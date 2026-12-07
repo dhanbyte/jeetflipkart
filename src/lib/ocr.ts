@@ -6,7 +6,7 @@ import type { LabelDraft } from "./types";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
-const MAX_PDF_PAGES = 30;
+const MAX_PDF_PAGES = 100;
 
 function textItemsFromPdf(items: unknown[]): PositionedText[] {
   return items.flatMap((value) => {
