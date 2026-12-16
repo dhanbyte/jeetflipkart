@@ -1,5 +1,5 @@
 import { supabase } from "./supabase";
-import type { Client, ClientBalance, EvidenceFile, LedgerEntry, ProductPriceDefault, ReturnRecord, Shipment, UserProfile, WorkspaceData } from "./types";
+import type { Client, ClientBalance, EvidenceFile, LedgerEntry, ProductPriceDefault, ReturnRecord, Shipment, StockMovement, StockProduct, StockReceipt, UserProfile, WorkspaceData } from "./types";
 
 function clientIdsFor(profile: UserProfile): string[] {
   if (profile.role === "client") return profile.clientId ? [profile.clientId] : [];
@@ -29,7 +29,7 @@ function toSupabaseRow<T extends Record<string, unknown>>(value: T): Record<stri
 
 async function fetchRows<T>(table: string, filters: Array<{ column: string; op: "eq" | "in" | "gte" | "lt"; value: unknown }> = []) {
   if (!supabase) throw new Error("Supabase is not configured.");
-  const sortColumn = table === "client_balances" || table === "product_price_defaults" ? "updated_at" : "created_at";
+  const sortColumn = table === "client_balances" || table === "product_price_defaults" || table === "stock_products" ? "updated_at" : "created_at";
   const rows: T[] = [];
   for (let offset = 0; ; offset += 500) {
     let query = supabase.from(table).select("*");
@@ -137,6 +137,22 @@ export async function loadWorkspaceSupabase(profile: UserProfile): Promise<Works
   };
 }
 
+export async function loadStockInventorySupabase(dateValue: string): Promise<{ products: StockProduct[]; movements: StockMovement[] }> {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const [year, month, day] = dateValue.split("-").map(Number);
+  if (!year || !month || !day) throw new Error("Choose a valid date for the stock report.");
+  const start = new Date(year, month - 1, day).toISOString();
+  const end = new Date(year, month - 1, day + 1).toISOString();
+  const [products, movements] = await Promise.all([
+    fetchRows<StockProduct>("stock_products"),
+    fetchRows<StockMovement>("stock_movements", [
+      { column: "created_at", op: "gte", value: start },
+      { column: "created_at", op: "lt", value: end },
+    ]),
+  ]);
+  return { products, movements };
+}
+
 export async function loadClientHistorySupabase(clientId: string): Promise<{ shipments: Shipment[]; ledgerEntries: LedgerEntry[] }> {
   const [shipments, ledgerEntries] = await Promise.all([
     fetchRows<Shipment>("shipments", [{ column: "client_id", op: "eq", value: clientId }]),
@@ -240,6 +256,22 @@ export async function createLedgerEntrySupabase(profile: UserProfile, input: Omi
   return { id: String(data) };
 }
 
+export async function receiveStockSupabase(input: StockReceipt, idempotencyKey: string) {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { data, error } = await supabase.rpc("receive_stock", {
+    p_stock_product_id: input.stockProductId || null,
+    p_product_name: input.productName,
+    p_sku: input.sku,
+    p_quantity: input.quantity,
+    p_unit_purchase_cost: input.unitPurchaseCost,
+    p_margin_per_unit: input.marginPerUnit,
+    p_note: input.note,
+    p_idempotency_key: idempotencyKey,
+  });
+  if (error) throw error;
+  return String(data);
+}
+
 export async function deleteLedgerEntrySupabase(id: string) {
   if (!supabase) throw new Error("Supabase is not configured.");
   const { error } = await supabase.rpc("reverse_ledger_entry", { p_entry_id: id, p_idempotency_key: crypto.randomUUID() });
@@ -261,6 +293,12 @@ export async function deleteShipmentSupabase(id: string) {
 export async function updateReturnRecordSupabase(id: string, patch: Partial<ReturnRecord>) {
   if (!supabase) throw new Error("Supabase is not configured.");
   const { error } = await supabase.rpc("update_return_record", { p_return_id: id, p_patch: patch });
+  if (error) throw error;
+}
+
+export async function deleteReturnRecordSupabase(id: string) {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { error } = await supabase.rpc("delete_return_record", { p_return_id: id });
   if (error) throw error;
 }
 

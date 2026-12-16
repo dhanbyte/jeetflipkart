@@ -1,9 +1,9 @@
 import { Check, Copy, FileImage, FileVideo, KeyRound, LoaderCircle, Plus, UploadCloud, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import type { ReactNode } from "react";
-import { createClient, createLedgerEntry, createReturnRecord, deleteUploadedFile, getProtectedFileUrl, PRIVATE_STORAGE_ENABLED, newReturnId, normalizeAwb, updateClientDetails, updateShipmentDetails, uploadReturnFile } from "../lib/data";
+import { createClient, createLedgerEntry, createReturnRecord, deleteUploadedFile, getProtectedFileUrl, PRIVATE_STORAGE_ENABLED, newReturnId, normalizeAwb, receiveStock, updateClientDetails, updateShipmentDetails, uploadReturnFile } from "../lib/data";
 import { saveClientLogin } from "../lib/clientLogin";
-import type { Client, EvidenceFile, LedgerType, ReturnCondition, Shipment, UserProfile } from "../lib/types";
+import type { Client, EvidenceFile, LedgerType, ReturnCondition, ReturnRecord, Shipment, StockProduct, StockReceipt, UserProfile } from "../lib/types";
 
 export function AddClientModal({ profile, onClose, onSaved }: { profile: UserProfile; onClose: () => void; onSaved: () => Promise<void> }) {
   const [name, setName] = useState("");
@@ -159,7 +159,14 @@ export function ClientLoginModal({ client, onClose, onSaved }: { client: Client;
   </Modal>;
 }
 
-export function ReturnModal({ clients, shipments, profile, onClose, onSaved }: { clients: Client[]; shipments: Shipment[]; profile: UserProfile; onClose: () => void; onSaved: () => Promise<void> }) {
+function findShipmentByTrackingCode(value: string, shipments: Shipment[]) {
+  const awbKey = normalizeAwb(value);
+  if (!awbKey) return undefined;
+  return shipments.find((shipment) => normalizeAwb(shipment.awb) === awbKey)
+    ?? shipments.find((shipment) => normalizeAwb(shipment.orderNumber) === awbKey);
+}
+
+export function ReturnModal({ clients, shipments, returns, profile, onClose, onSaved }: { clients: Client[]; shipments: Shipment[]; returns: ReturnRecord[]; profile: UserProfile; onClose: () => void; onSaved: () => Promise<void> }) {
   const initialClientId = profile.role === "client" ? profile.clientId ?? "" : "";
   const [clientId, setClientId] = useState(initialClientId);
   const [shipmentId, setShipmentId] = useState("");
@@ -174,6 +181,12 @@ export function ReturnModal({ clients, shipments, profile, onClose, onSaved }: {
   const [error, setError] = useState("");
 
   const selectedShipment = shipments.find((shipment) => shipment.id === shipmentId);
+  const trackingMatch = useMemo(() => findShipmentByTrackingCode(trackingIdInput, shipments), [trackingIdInput, shipments]);
+  const duplicateReturn = returns.find((record) => {
+    if (!selectedShipment) return false;
+    const sameShipment = record.shipmentId === selectedShipment.id || normalizeAwb(record.awb) === normalizeAwb(selectedShipment.awb);
+    return sameShipment && normalizeAwb(record.returnAwb ?? "") === normalizeAwb(returnAwb);
+  });
   const clientShipments = useMemo(() => {
     if (!clientId) return shipments;
     return shipments.filter((shipment) => shipment.clientId === clientId);
@@ -181,33 +194,26 @@ export function ReturnModal({ clients, shipments, profile, onClose, onSaved }: {
 
   useEffect(() => {
     if (!trackingIdInput.trim()) {
-      if (shipmentId && !selectedShipment) setShipmentId("");
+      setShipmentId("");
       return;
     }
-    const normalizedInput = trackingIdInput.trim().toUpperCase();
-    const match = shipments.find((shipment) => (
-      normalizeAwb(shipment.awb) === normalizeAwb(normalizedInput) ||
-      shipment.orderNumber.toUpperCase() === normalizedInput ||
-      shipment.orderNumber.toUpperCase().includes(normalizedInput) ||
-      normalizeAwb(shipment.awb).includes(normalizeAwb(normalizedInput))
-    ));
-    if (!match) return;
-    setClientId(match.clientId);
-    setShipmentId(match.id);
-    setTrackingIdInput(match.awb || match.orderNumber);
-  }, [trackingIdInput, shipments, selectedShipment, shipmentId]);
-
-  useEffect(() => {
-    if (selectedShipment && selectedShipment.clientId !== clientId) {
-      setClientId(selectedShipment.clientId);
+    if (!trackingMatch) {
+      setShipmentId("");
+      return;
     }
-  }, [selectedShipment, clientId]);
+    setClientId(trackingMatch.clientId);
+    setShipmentId(trackingMatch.id);
+    if (trackingIdInput !== (trackingMatch.awb || trackingMatch.orderNumber)) {
+      setTrackingIdInput(trackingMatch.awb || trackingMatch.orderNumber);
+    }
+  }, [trackingIdInput, trackingMatch]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError("");
     if (!clientId) return setError("Choose a client.");
     if (!selectedShipment) return setError("Choose the original shipment.");
+    if (duplicateReturn) return setError("A return with this shipment and return tracking ID is already recorded.");
     setBusy(true);
     const evidence: EvidenceFile[] = [];
     let recordSaved = false;
@@ -247,13 +253,14 @@ export function ReturnModal({ clients, shipments, profile, onClose, onSaved }: {
   return <Modal title="Record a return" description={PRIVATE_STORAGE_ENABLED ? "Attach optional return parcel photos and an unboxing video." : "Supabase private storage is not configured; return evidence cannot be uploaded."} onClose={onClose} wide>
     <form className="modal-form" onSubmit={submit}>
       <div className="form-grid">
-        <label className="form-field"><span className="field-label">Tracking ID / AWB</span><input className="input" value={trackingIdInput} onChange={(event) => setTrackingIdInput(event.target.value)} placeholder="Paste tracking ID or AWB" /></label>
-        <label className="form-field"><span className="field-label">Client / panel</span><select className="input" value={clientId} onChange={(event) => { setClientId(event.target.value); if (!event.target.value) setShipmentId(""); }} required><option value="">Choose client</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name} · {client.panelName}</option>)}</select></label>
+        <label className="form-field"><span className="field-label">Scan tracking ID / AWB</span><input className="input" autoFocus value={trackingIdInput} onChange={(event) => { setTrackingIdInput(event.target.value); setShipmentId(""); setError(""); }} onKeyDown={(event) => { if (event.key !== "Enter") return; event.preventDefault(); const match = findShipmentByTrackingCode(event.currentTarget.value, shipments); if (!match) { setShipmentId(""); setError("No saved shipment matches this tracking ID. Check the barcode and scan again."); return; } setClientId(match.clientId); setShipmentId(match.id); setTrackingIdInput(match.awb || match.orderNumber); setError(""); }} placeholder="Scan barcode or type the exact AWB" /><small className="field-help">A barcode scanner can type the AWB here; client and order details fill automatically.</small></label>
+        <label className="form-field"><span className="field-label">Client / panel</span><select className="input" value={clientId} onChange={(event) => { setClientId(event.target.value); setShipmentId(""); setTrackingIdInput(""); }} required><option value="">Choose client</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name} · {client.panelName}</option>)}</select></label>
         <label className="form-field"><span className="field-label">Original shipment</span><select className="input" value={shipmentId} onChange={(event) => { setShipmentId(event.target.value); const next = shipments.find((shipment) => shipment.id === event.target.value); if (next) { setClientId(next.clientId); setTrackingIdInput(next.awb || next.orderNumber); } }} required><option value="">Choose order / AWB</option>{clientShipments.map((shipment) => <option key={shipment.id} value={shipment.id}>{shipment.orderNumber} · {shipment.awb} · {shipment.items[0]?.productName ?? "Product"} · {clients.find((client) => client.id === shipment.clientId)?.name ?? shipment.clientId}</option>)}</select></label>
         <Field label="Return AWB (if shown)" value={returnAwb} onChange={setReturnAwb} />
         <Field label="Return reason" value={reason} onChange={setReason} placeholder="Wrong item, damaged, customer return…" />
       </div>
-      {selectedShipment ? <div className="linked-order"><strong>{selectedShipment.customerName}</strong><span>{selectedShipment.items.map((item) => `${item.productName} × ${item.quantity}`).join(" · ")}</span><span>Order {selectedShipment.orderNumber} · AWB {selectedShipment.awb}</span></div> : null}
+      {selectedShipment ? <div className="linked-order"><strong>{selectedShipment.customerName}</strong><span>{selectedShipment.items.map((item) => `${item.productName} × ${item.quantity}`).join(" · ")}</span><span>{clients.find((client) => client.id === selectedShipment.clientId)?.name ?? "Client"} · Order {selectedShipment.orderNumber} · AWB {selectedShipment.awb}</span></div> : null}
+      {duplicateReturn ? <div className="form-error" role="alert">This return tracking ID is already saved for the selected order. Delete the duplicate record first if it was added by mistake.</div> : null}
       <label className="form-field"><span className="field-label">Inspection result</span><select className="input" value={condition} onChange={(event) => setCondition(event.target.value as ReturnCondition)}><option value="quarantine">Needs inspection / quarantine</option><option value="sellable">Sellable / restock</option><option value="damaged">Damaged</option><option value="wrong_item">Wrong item received</option><option value="missing_parts">Missing parts</option><option value="disposed">Disposed</option></select></label>
       <label className="form-field"><span className="field-label">Notes</span><textarea className="input textarea" rows={2} value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="Describe the parcel and product condition." /></label>
       {PRIVATE_STORAGE_ENABLED ? <>
@@ -344,6 +351,65 @@ export function EditShipmentModal({ shipment, onClose, onSaved }: { shipment: Sh
   </Modal>;
 }
 
+export function StockEntryModal({ profile, product, onClose, onSaved }: { profile: UserProfile; product?: StockProduct; onClose: () => void; onSaved: () => Promise<void> }) {
+  const [productName, setProductName] = useState(product?.productName ?? "");
+  const [sku, setSku] = useState(product?.sku ?? "");
+  const [quantity, setQuantity] = useState("1");
+  const [unitPurchaseCost, setUnitPurchaseCost] = useState(String(product?.unitPurchaseCost ?? 0));
+  const [marginPerUnit, setMarginPerUnit] = useState(String(product?.marginPerUnit ?? 0));
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const requestKey = useRef({ fingerprint: "", id: crypto.randomUUID() });
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError("");
+    const parsedQuantity = Number(quantity);
+    const parsedCost = Number(unitPurchaseCost);
+    const parsedMargin = Number(marginPerUnit);
+    if (!productName.trim()) return setError("Enter the product name.");
+    if (!Number.isFinite(parsedQuantity) || parsedQuantity <= 0) return setError("Enter a quantity greater than zero.");
+    if (!Number.isFinite(parsedCost) || parsedCost < 0) return setError("Enter a valid purchase cost.");
+    if (!Number.isFinite(parsedMargin) || parsedMargin < 0) return setError("Enter a valid margin.");
+    const receipt: StockReceipt = {
+      stockProductId: product?.id,
+      productName: productName.trim(),
+      sku: sku.trim(),
+      quantity: parsedQuantity,
+      unitPurchaseCost: parsedCost,
+      marginPerUnit: parsedMargin,
+      note: note.trim(),
+    };
+    const fingerprint = JSON.stringify(receipt);
+    if (requestKey.current.fingerprint !== fingerprint) requestKey.current = { fingerprint, id: crypto.randomUUID() };
+    setBusy(true);
+    try {
+      await receiveStock(profile, receipt, requestKey.current.id);
+      await onSaved();
+      onClose();
+    } catch (issue) {
+      setError(issue instanceof Error ? issue.message : "Stock could not be saved.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <Modal title={product ? "Receive more stock" : "Add product stock"} description="Purchase cost and fixed margin are private to administrators. Stock increases when this receipt is saved." onClose={onClose}>
+    <form className="modal-form" onSubmit={submit}>
+      <Field label="Product name" value={productName} onChange={setProductName} required />
+      <Field label="SKU (optional)" value={sku} onChange={setSku} />
+      <Field label="Quantity received" value={quantity} onChange={setQuantity} type="number" min="0.001" step="0.001" required />
+      <Field label="Purchase cost per unit ₹" value={unitPurchaseCost} onChange={setUnitPurchaseCost} type="number" min="0" step="0.01" required />
+      <Field label="Internal margin per unit ₹" value={marginPerUnit} onChange={setMarginPerUnit} type="number" min="0" step="0.01" required />
+      <Field label="Receipt note (optional)" value={note} onChange={setNote} placeholder="Supplier, invoice, or stock note" />
+      <div className="hint-box"><Check size={16} /><span>Margin is recorded internally only. It is not added to the customer’s product charge.</span></div>
+      {error ? <FormError>{error}</FormError> : null}
+      <ModalFooter onClose={onClose} busy={busy} action="Save stock receipt" />
+    </form>
+  </Modal>;
+}
+
 type LedgerAction = "settlement" | "claim" | "payout" | "deduction" | "receivable" | "client-receipt" | "expense" | "adjustment-up" | "adjustment-down" | "wallet-credit" | "wallet-debit";
 
 const actionLabels: Record<LedgerAction, string> = {
@@ -385,7 +451,7 @@ export function LedgerModal({ clients, profile, onClose, onSaved, initialClientI
       payout: { type: "client_payment", direction: "out", payableDelta: -value, receivableDelta: 0, cashDelta: -value, walletDelta: 0 },
       deduction: { type: "adjustment", direction: "out", payableDelta: -value, receivableDelta: 0, cashDelta: 0, walletDelta: 0 },
       receivable: { type: "adjustment", direction: "out", payableDelta: 0, receivableDelta: value, cashDelta: 0, walletDelta: 0 },
-      "client-receipt": { type: "client_receipt", direction: "in", payableDelta: 0, receivableDelta: -value, cashDelta: value, walletDelta: 0 },
+      "client-receipt": { type: "client_receipt", direction: "in", payableDelta: 0, receivableDelta: 0, cashDelta: value, walletDelta: value },
       expense: { type: "product_cost", direction: "out", payableDelta: 0, receivableDelta: 0, cashDelta: -value, walletDelta: 0 },
       "adjustment-up": { type: "adjustment", direction: "in", payableDelta: value, receivableDelta: 0, cashDelta: 0, walletDelta: 0 },
       "adjustment-down": { type: "adjustment", direction: "out", payableDelta: -value, receivableDelta: 0, cashDelta: 0, walletDelta: 0 },
@@ -411,7 +477,7 @@ export function LedgerModal({ clients, profile, onClose, onSaved, initialClientI
   return <Modal title={title} description={descriptionText} onClose={onClose}>
     <form className="modal-form" onSubmit={submit}>
       <label className="form-field"><span className="field-label">Client / panel</span><select className="input" value={clientId} onChange={(event) => setClientId(event.target.value)} required disabled={Boolean(presetAction)}><option value="">Choose client</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name} · {client.panelName}</option>)}</select></label>
-      {presetAction ? <div className="hint-box"><Check size={16} /><span>{presetAction === "client-receipt" ? `Payment received · pending balance ${formatRupees(dueFromClient)}. The amount adds to cash and reduces the pending balance; any extra remains as client credit.` : presetAction === "receivable" ? "Adding this amount increases the total pending from this client." : presetAction === "wallet-credit" ? "Credit increases the prepaid wallet. Turn off cash received if this is only correcting a previous wallet entry." : "Debit reduces the prepaid wallet without changing cash or the client's pending balance."}</span></div> : <label className="form-field"><span className="field-label">Entry type</span><select className="input" value={action} onChange={(event) => { const next = event.target.value as LedgerAction; setAction(next); if (next === "wallet-credit") setWalletCashReceived(true); }}><option value="settlement">{actionLabels.settlement}</option><option value="claim">{actionLabels.claim}</option><option value="payout">{actionLabels.payout}</option><option value="deduction">{actionLabels.deduction}</option><option value="receivable">{actionLabels.receivable}</option><option value="client-receipt">{actionLabels["client-receipt"]}</option><option value="expense">{actionLabels.expense}</option><option value="adjustment-up">{actionLabels["adjustment-up"]}</option><option value="adjustment-down">{actionLabels["adjustment-down"]}</option>{profile.role === "admin" ? <><option value="wallet-credit">{actionLabels["wallet-credit"]}</option><option value="wallet-debit">{actionLabels["wallet-debit"]}</option></> : null}</select></label>}
+      {presetAction ? <div className="hint-box"><Check size={16} /><span>{presetAction === "client-receipt" ? `Current ${dueFromClient > 0 ? "amount due" : dueFromClient < 0 ? "advance credit" : "balance"} ${formatRupees(Math.abs(dueFromClient))}. This payment applies to the oldest unpaid product charges first; any extra becomes client advance.` : presetAction === "receivable" ? "Adding this amount increases the total pending from this client." : presetAction === "wallet-credit" ? "Credit increases the prepaid wallet. Turn off cash received if this is only correcting a previous wallet entry." : "Debit reduces the prepaid wallet without changing cash or the client's pending balance."}</span></div> : <label className="form-field"><span className="field-label">Entry type</span><select className="input" value={action} onChange={(event) => { const next = event.target.value as LedgerAction; setAction(next); if (next === "wallet-credit") setWalletCashReceived(true); }}><option value="settlement">{actionLabels.settlement}</option><option value="claim">{actionLabels.claim}</option><option value="payout">{actionLabels.payout}</option><option value="deduction">{actionLabels.deduction}</option><option value="receivable">{actionLabels.receivable}</option><option value="client-receipt">{actionLabels["client-receipt"]}</option><option value="expense">{actionLabels.expense}</option><option value="adjustment-up">{actionLabels["adjustment-up"]}</option><option value="adjustment-down">{actionLabels["adjustment-down"]}</option>{profile.role === "admin" ? <><option value="wallet-credit">{actionLabels["wallet-credit"]}</option><option value="wallet-debit">{actionLabels["wallet-debit"]}</option></> : null}</select></label>}
       <Field label="Amount ₹" value={amount} onChange={setAmount} type="number" min="0.01" step="0.01" required />
       {action === "wallet-credit" ? <label className="wallet-cash-toggle"><input type="checkbox" checked={walletCashReceived} onChange={(event) => setWalletCashReceived(event.target.checked)} /><span>Cash received now · include in cash totals</span></label> : null}
       <Field label="Description" value={description} onChange={setDescription} required placeholder="e.g. Settlement for orders delivered today" />

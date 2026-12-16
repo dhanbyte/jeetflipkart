@@ -28,12 +28,25 @@ const emptyDraft: LabelDraft = {
   productName: "", sku: "", quantity: "1", invoiceTotal: "", rawText: "",
 };
 
+const MAX_LABELS_PER_BATCH = 500;
+
 function lineAmount(items: ShipmentItem[]) {
   return items.reduce((sum, item) => sum + Math.max(0, Number(item.unitCost) || 0) * Math.max(0, Number(item.quantity) || 0), 0);
 }
 
 function totalQuantity(items: ShipmentItem[]) {
   return items.reduce((sum, item) => sum + Math.max(0, Number(item.quantity) || 0), 0);
+}
+
+async function forEachWithConcurrency<T>(items: T[], concurrency: number, action: (item: T, index: number) => Promise<void>) {
+  let nextIndex = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const index = nextIndex++;
+      await action(items[index], index);
+    }
+  });
+  await Promise.all(workers);
 }
 
 function missingLabelFields(label: LabelReview) {
@@ -118,16 +131,21 @@ export function UploadLabelModal({ clients, profile, demoMode = false, existingA
       const { readLabel } = await import("../lib/ocr");
       const additions: LabelReview[] = [];
       for (const [fileIndex, sourceFile] of nextFiles.entries()) {
+        const remaining = MAX_LABELS_PER_BATCH - labels.length - additions.length;
+        if (remaining <= 0) {
+          setError(`A batch can contain at most ${MAX_LABELS_PER_BATCH} labels. Confirm these labels before adding more.`);
+          break;
+        }
         try {
-          const drafts = await readLabel(sourceFile, (value) => setProgress(Math.round(((fileIndex + value / 100) / nextFiles.length) * 100)));
-          additions.push(...drafts.map((draft) => {
+          const pages = await readLabel(sourceFile, (value) => setProgress(Math.round(((fileIndex + value / 100) / nextFiles.length) * 100)), remaining);
+          additions.push(...pages.map(({ draft, file }) => {
             const priceDefault = findProductPriceDefault(productPriceDefaults, draft.sku, draft.productName);
             return {
               draft: { ...emptyDraft, ...draft },
               items: [{ productName: draft.productName, sku: draft.sku, quantity: Number(draft.quantity) || 1, unitCost: priceDefault?.unitCost ?? 0 }],
               priceDraft: priceDefault?.unitCost ? String(priceDefault.unitCost) : "",
               shipmentId: demoMode ? `DEMO-${crypto.randomUUID()}` : newShipmentId(),
-              sourceFile,
+              sourceFile: file,
               saved: false,
             };
           }));
@@ -135,7 +153,7 @@ export function UploadLabelModal({ clients, profile, demoMode = false, existingA
           setError((current) => [current, `${sourceFile.name}: ${issue instanceof Error ? issue.message : "Could not read this file."}`].filter(Boolean).join(" "));
         }
       }
-      if (!additions.length) throw new Error("No label pages were read. Choose a clearer PDF, JPG or PNG file.");
+      if (!additions.length && labels.length === 0) setError((current) => current || "No label pages were read. Choose a clearer PDF, JPG or PNG file.");
       setLabels((current) => [...current, ...additions]);
     } catch (issue) {
       setError((current) => [current, issue instanceof Error ? issue.message : "Could not read these labels."].filter(Boolean).join(" "));
@@ -172,56 +190,74 @@ export function UploadLabelModal({ clients, profile, demoMode = false, existingA
 
     setSaving(true);
     setPriceWarning("");
-    let savedThisRun = 0;
-    let failedRow = 0;
-    let localOnlyPrice = false;
-    try {
-      for (const [index, label] of labels.entries()) {
-        if (label.saved) continue;
-        failedRow = index + 1;
-        const awb = label.draft.awb.trim();
-        const shipmentDetails = {
-          clientId,
-          clientName: client.name,
-          orderNumber: label.draft.orderNumber.trim() || label.draft.subOrderNumber.trim() || awb,
-          subOrderNumber: label.draft.subOrderNumber.trim(),
-          awb,
-          courier: label.draft.courier.trim(),
-          customerName: label.draft.customerName.trim(),
-          customerAddress: label.draft.customerAddress.trim(),
-          customerPhone: label.draft.customerPhone.trim(),
-          items: label.items.map((item) => ({ ...item, productName: item.productName.trim(), sku: item.sku.trim() })),
-          invoiceTotal: Number(label.draft.invoiceTotal) || 0,
-          status: "ready" as const,
-        };
-        for (const item of shipmentDetails.items) {
-          if (item.unitCost <= 0 || !item.productName) continue;
-          const id = productPriceDefaultKey(item.sku, item.productName);
-          let saveResult: "synced" | "local" | "memory" = "synced";
-          if (!demoMode) {
-            try {
-              saveResult = await saveProductPriceDefault(profile, item);
-            } catch {
-              saveResult = "memory";
-            }
-          }
-          onProductPriceDefaultSaved?.({ id, ...item, updatedAt: new Date() });
-          if (saveResult === "local") {
-            localOnlyPrice = true;
-          } else if (saveResult === "memory") {
-            localOnlyPrice = true;
-          }
-        }
-        if (demoMode) {
-          const demoShipment: Shipment = { ...shipmentDetails, id: label.shipmentId, createdBy: profile.uid, createdAt: new Date(), updatedAt: new Date() };
-          await onSaved(demoShipment);
-        } else {
-          await createShipment(profile, shipmentDetails, label.sourceFile, label.shipmentId);
-        }
-        savedThisRun += 1;
-        setLabels((current) => current.map((entry, labelIndex) => labelIndex === index ? { ...entry, saved: true } : entry));
+    const pending = labels.map((label, index) => ({ label, index })).filter(({ label }) => !label.saved);
+    const latestPriceById = new Map<string, ShipmentItem>();
+    for (const { label } of pending) {
+      for (const item of label.items) {
+        if (item.unitCost > 0 && item.productName) latestPriceById.set(productPriceDefaultKey(item.sku, item.productName), item);
       }
+    }
+    let savedThisRun = 0;
+    let localOnlyPrice = false;
+    const failures: string[] = [];
+    const priceSavePromises = new Map<string, Promise<void>>();
+    const rememberPrice = (item: ShipmentItem) => {
+      const id = productPriceDefaultKey(item.sku, item.productName);
+      const existing = priceSavePromises.get(id);
+      if (existing) return existing;
+      const latestItem = latestPriceById.get(id) ?? item;
+      const request = (async () => {
+        let saveResult: "synced" | "local" | "memory" = "synced";
+        if (!demoMode) {
+          try {
+            saveResult = await saveProductPriceDefault(profile, latestItem);
+          } catch {
+            saveResult = "memory";
+          }
+        }
+        onProductPriceDefaultSaved?.({ id, ...latestItem, updatedAt: new Date() });
+        if (saveResult !== "synced") localOnlyPrice = true;
+      })();
+      priceSavePromises.set(id, request);
+      return request;
+    };
+    try {
+      await forEachWithConcurrency(pending, 4, async ({ label, index }) => {
+        try {
+          const awb = label.draft.awb.trim();
+          const shipmentDetails = {
+            clientId,
+            clientName: client.name,
+            orderNumber: label.draft.orderNumber.trim() || label.draft.subOrderNumber.trim() || awb,
+            subOrderNumber: label.draft.subOrderNumber.trim(),
+            awb,
+            courier: label.draft.courier.trim(),
+            customerName: label.draft.customerName.trim(),
+            customerAddress: label.draft.customerAddress.trim(),
+            customerPhone: label.draft.customerPhone.trim(),
+            items: label.items.map((item) => ({ ...item, productName: item.productName.trim(), sku: item.sku.trim() })),
+            invoiceTotal: Number(label.draft.invoiceTotal) || 0,
+            status: "ready" as const,
+          };
+          await Promise.all(shipmentDetails.items.filter((item) => item.unitCost > 0 && item.productName).map(rememberPrice));
+          if (demoMode) {
+            const demoShipment: Shipment = { ...shipmentDetails, id: label.shipmentId, createdBy: profile.uid, createdAt: new Date(), updatedAt: new Date() };
+            await onSaved(demoShipment);
+          } else {
+            await createShipment(profile, shipmentDetails, label.sourceFile, label.shipmentId);
+          }
+          savedThisRun += 1;
+          setLabels((current) => current.map((entry, labelIndex) => labelIndex === index ? { ...entry, saved: true } : entry));
+        } catch (issue) {
+          failures.push(`Row ${index + 1}: ${issue instanceof Error ? issue.message : "The shipment could not be saved."}`);
+        }
+      });
       if (!demoMode && savedThisRun > 0) await onSaved();
+      if (failures.length) {
+        const remainingFailures = failures.length > 5 ? ` …and ${failures.length - 5} more failed row(s).` : "";
+        setError(`${savedThisRun ? `Saved ${savedThisRun} label${savedThisRun === 1 ? "" : "s"}. ` : ""}${failures.slice(0, 5).join(" ")}${remainingFailures}`);
+        return;
+      }
       setSuccess(true);
       const notices = [
         localOnlyPrice ? "Product prices are remembered on this browser only because Firestore sync is blocked." : "",
@@ -232,7 +268,7 @@ export function UploadLabelModal({ clients, profile, demoMode = false, existingA
     } catch (issue) {
       if (!demoMode && savedThisRun > 0) await onSaved().catch(() => undefined);
       const reason = issue instanceof Error ? issue.message : "The shipment could not be saved.";
-      setError(`${savedThisRun ? `Saved ${savedThisRun} label${savedThisRun === 1 ? "" : "s"}. ` : ""}Row ${failedRow || 1}: ${reason}`);
+      setError(`${savedThisRun ? `Saved ${savedThisRun} label${savedThisRun === 1 ? "" : "s"}. ` : ""}${reason}`);
     } finally {
       setSaving(false);
     }
@@ -244,11 +280,11 @@ export function UploadLabelModal({ clients, profile, demoMode = false, existingA
       <form onSubmit={handleSubmit}>
         <div className="modal-body upload-body upload-compact-body">
           <div className="upload-column upload-compact-sidebar">
-            <button type="button" className={`dropzone ${files.length ? "dropzone-ready" : ""}`} onClick={() => fileInput.current?.click()}>
-              <input ref={fileInput} type="file" accept="application/pdf,image/jpeg,image/png,image/webp" multiple onChange={handleFiles} hidden />
+            <button type="button" className={`dropzone ${files.length ? "dropzone-ready" : ""}`} onClick={() => fileInput.current?.click()} disabled={reading || labels.length >= MAX_LABELS_PER_BATCH}>
+              <input ref={fileInput} type="file" accept="application/pdf,image/jpeg,image/png" multiple onChange={handleFiles} hidden />
               <span className="dropzone-icon">{reading ? <LoaderCircle className="spin" size={23} /> : files.length ? <FileText size={23} /> : <UploadCloud size={23} />}</span>
-              <strong>{files.length ? `${files.length} file${files.length === 1 ? "" : "s"} selected` : "Choose label files"}</strong>
-              <small>{reading ? `Reading… ${progress}%` : "Click to add multiple PDF, JPG or PNG files · max 25 MB each"}</small>
+              <strong>{labels.length >= MAX_LABELS_PER_BATCH ? "500-label batch limit reached" : labels.length ? `${labels.length} / ${MAX_LABELS_PER_BATCH} labels ready` : files.length ? `${files.length} file${files.length === 1 ? "" : "s"} selected` : "Choose label files"}</strong>
+              <small>{reading ? `Reading… ${progress}%` : "Add multiple files or a multi-page PDF · max 500 labels and 25 MB per file"}</small>
               {reading ? <span className="progress-track"><span style={{ width: `${progress}%` }} /></span> : null}
             </button>
             <div className="upload-client-field"><label className="field-label" htmlFor="label-client">Client / Meesho panel</label><select id="label-client" className="input" value={clientId} onChange={(event) => setClientId(event.target.value)} required><option value="">Select a client</option>{clients.filter((client) => client.active).map((client) => <option value={client.id} key={client.id}>{client.name} · {client.panelName}</option>)}</select></div>

@@ -44,6 +44,41 @@ export interface ProductPriceDefault {
   updatedAt?: StoredDate;
 }
 
+export interface StockProduct {
+  id: string;
+  productName: string;
+  sku: string;
+  quantityOnHand: number;
+  unitPurchaseCost: number;
+  marginPerUnit: number;
+  createdAt?: StoredDate;
+  updatedAt?: StoredDate;
+}
+
+export interface StockMovement {
+  id: string;
+  stockProductId: string;
+  shipmentId?: string;
+  productName: string;
+  sku: string;
+  movementType: "stock_in" | "shipment_out";
+  quantityDelta: number;
+  unitPurchaseCost: number;
+  marginPerUnit: number;
+  note: string;
+  createdAt?: StoredDate;
+}
+
+export interface StockReceipt {
+  stockProductId?: string;
+  productName: string;
+  sku: string;
+  quantity: number;
+  unitPurchaseCost: number;
+  marginPerUnit: number;
+  note: string;
+}
+
 export type ShipmentStatus =
   | "ready"
   | "dispatched"

@@ -6,7 +6,47 @@ import type { LabelDraft } from "./types";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
-const MAX_PDF_PAGES = 100;
+const MAX_LABELS_PER_BATCH = 500;
+
+interface LabelPage {
+  draft: LabelDraft;
+  file: File;
+}
+
+type PdfDocument = Awaited<ReturnType<typeof pdfjsLib.getDocument>["promise"]>;
+type PdfPage = Awaited<ReturnType<PdfDocument["getPage"]>>;
+type OcrWorker = Awaited<ReturnType<typeof createWorker>>;
+
+let sharedOcrWorker: Promise<OcrWorker> | null = null;
+let workerProgressHandler: ((progress: number) => void) | undefined;
+let workerReleaseTimer: number | undefined;
+
+function getSharedOcrWorker(onProgress: (progress: number) => void) {
+  workerProgressHandler = onProgress;
+  if (workerReleaseTimer !== undefined) window.clearTimeout(workerReleaseTimer);
+  if (!sharedOcrWorker) {
+    sharedOcrWorker = createWorker("eng", 1, {
+      logger: (message) => {
+        if (message.status === "recognizing text") workerProgressHandler?.(message.progress);
+      },
+    }).catch((issue: unknown) => {
+      sharedOcrWorker = null;
+      throw issue;
+    });
+  }
+  return sharedOcrWorker;
+}
+
+function releaseSharedOcrWorkerLater() {
+  if (workerReleaseTimer !== undefined) window.clearTimeout(workerReleaseTimer);
+  workerReleaseTimer = window.setTimeout(() => {
+    const worker = sharedOcrWorker;
+    sharedOcrWorker = null;
+    workerProgressHandler = undefined;
+    workerReleaseTimer = undefined;
+    if (worker) void worker.then((activeWorker) => activeWorker.terminate());
+  }, 60_000);
+}
 
 function textItemsFromPdf(items: unknown[]): PositionedText[] {
   return items.flatMap((value) => {
@@ -45,7 +85,27 @@ function canvasForImage(file: File): Promise<HTMLCanvasElement> {
 
 async function recognizeCanvas(canvas: HTMLCanvasElement, worker: Awaited<ReturnType<typeof createWorker>>) {
   const result = await worker.recognize(canvas);
+  releaseSharedOcrWorkerLater();
   return result.data.text;
+}
+
+async function renderPdfPage(page: PdfPage, scale: number) {
+  const viewport = page.getViewport({ scale });
+  const canvas = document.createElement("canvas");
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  if (!context) throw new Error("This browser could not prepare the PDF page for download.");
+  canvas.width = Math.ceil(viewport.width);
+  canvas.height = Math.ceil(viewport.height);
+  await page.render({ canvas, canvasContext: context, viewport }).promise;
+  return canvas;
+}
+
+async function pdfPageFile(canvas: HTMLCanvasElement, sourceFile: File, pageNumber: number) {
+  const blob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((result) => result ? resolve(result) : reject(new Error("This browser could not export the PDF page.")), "image/png");
+  });
+  const baseName = sourceFile.name.replace(/\.pdf$/i, "").replace(/[^a-zA-Z0-9._-]/g, "_") || "label";
+  return new File([blob], `${baseName}-page-${String(pageNumber).padStart(3, "0")}.png`, { type: "image/png" });
 }
 
 function needsOcrFallback(draft: LabelDraft) {
@@ -72,23 +132,18 @@ function fillMissingFields(primary: LabelDraft, fallback: LabelDraft): LabelDraf
 
 export { parseLabelText };
 
-export async function readLabel(file: File, onProgress?: (progress: number) => void): Promise<LabelDraft[]> {
+export async function readLabel(file: File, onProgress?: (progress: number) => void, maxLabels = MAX_LABELS_PER_BATCH): Promise<LabelPage[]> {
   if (file.size > 25 * 1024 * 1024) throw new Error("Label file is too large. Please use a file smaller than 25 MB.");
-  if (!(file.type.startsWith("image/") || file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf"))) {
+  if (!(file.type === "image/jpeg" || file.type === "image/png" || file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf"))) {
     throw new Error("Upload a PDF, JPG or PNG label.");
   }
 
   let activeOcrPage = 1;
   let pageCount = 1;
-  let worker: Awaited<ReturnType<typeof createWorker>> | undefined;
+  let worker: OcrWorker | undefined;
   const getWorker = async () => {
-    if (!worker) {
-      worker = await createWorker("eng", 1, { logger: (message) => {
-        if (message.status === "recognizing text") {
-          onProgress?.(Math.round(((activeOcrPage - 1 + message.progress) / pageCount) * 100));
-        }
-      } });
-    }
+    worker = await getSharedOcrWorker((value) => onProgress?.(Math.round(((activeOcrPage - 1 + value) / pageCount) * 100)));
+    releaseSharedOcrWorkerLater();
     return worker;
   };
 
@@ -96,12 +151,19 @@ export async function readLabel(file: File, onProgress?: (progress: number) => v
     const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) });
     try {
       const pdf = await loadingTask.promise;
-      if (pdf.numPages > MAX_PDF_PAGES) throw new Error(`This PDF has ${pdf.numPages} pages. Upload up to ${MAX_PDF_PAGES} label pages at a time.`);
+      if (pdf.numPages > maxLabels) throw new Error(`This PDF has ${pdf.numPages} pages, but only ${maxLabels} label slots remain in this batch (maximum ${MAX_LABELS_PER_BATCH}).`);
       pageCount = pdf.numPages;
-      const drafts: LabelDraft[] = [];
+      const drafts: LabelPage[] = [];
       for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
         activeOcrPage = pageNumber;
         const page = await pdf.getPage(pageNumber);
+        let canvas: HTMLCanvasElement | undefined;
+        const pageFile = pdf.numPages === 1
+          ? file
+          : await (async () => {
+            canvas = await renderPdfPage(page, 2);
+            return pdfPageFile(canvas, file, pageNumber);
+          })();
         const viewport = page.getViewport({ scale: 1 });
         const content = await page.getTextContent();
         const items = textItemsFromPdf(content.items);
@@ -109,56 +171,40 @@ export async function readLabel(file: File, onProgress?: (progress: number) => v
         if (extractedText.length >= 120) {
           const directDraft = parsePositionedLabel(items, viewport.width, viewport.height);
           if (!needsOcrFallback(directDraft)) {
-            drafts.push(directDraft);
+            drafts.push({ draft: directDraft, file: pageFile });
+            if (canvas) canvas.width = 0;
             onProgress?.(Math.round((pageNumber / pdf.numPages) * 100));
             continue;
           }
 
           const ocrWorker = await getWorker();
-          const canvas = document.createElement("canvas");
-          const context = canvas.getContext("2d", { willReadFrequently: true });
-          if (!context) throw new Error("This browser could not prepare the PDF for reading.");
-          const renderViewport = page.getViewport({ scale: 1.2 });
-          canvas.width = Math.ceil(renderViewport.width);
-          canvas.height = Math.ceil(renderViewport.height);
-          await page.render({ canvas, canvasContext: context, viewport: renderViewport }).promise;
-          const fallbackDraft = parseLabelText(await recognizeCanvas(canvas, ocrWorker));
-          drafts.push(fillMissingFields(directDraft, fallbackDraft));
-          canvas.width = 0;
-          canvas.height = 0;
+          const ocrCanvas = canvas ?? await renderPdfPage(page, 1.2);
+          const fallbackDraft = parseLabelText(await recognizeCanvas(ocrCanvas, ocrWorker));
+          drafts.push({ draft: fillMissingFields(directDraft, fallbackDraft), file: pageFile });
+          ocrCanvas.width = 0;
+          ocrCanvas.height = 0;
           onProgress?.(Math.round((pageNumber / pdf.numPages) * 100));
           continue;
         }
 
         const ocrWorker = await getWorker();
-        const canvas = document.createElement("canvas");
-        const context = canvas.getContext("2d", { willReadFrequently: true });
-        if (!context) throw new Error("This browser could not prepare the PDF for reading.");
-        const renderViewport = page.getViewport({ scale: 1.2 });
-        canvas.width = Math.ceil(renderViewport.width);
-        canvas.height = Math.ceil(renderViewport.height);
-        await page.render({ canvas, canvasContext: context, viewport: renderViewport }).promise;
-        drafts.push(parseLabelText(await recognizeCanvas(canvas, ocrWorker)));
-        canvas.width = 0;
-        canvas.height = 0;
+        const ocrCanvas = canvas ?? await renderPdfPage(page, 1.2);
+        drafts.push({ draft: parseLabelText(await recognizeCanvas(ocrCanvas, ocrWorker)), file: pageFile });
+        ocrCanvas.width = 0;
+        ocrCanvas.height = 0;
         onProgress?.(Math.round((pageNumber / pdf.numPages) * 100));
       }
       return drafts;
     } finally {
-      if (worker) await worker.terminate();
       await loadingTask.destroy();
     }
   }
 
   const ocrWorker = await getWorker();
-  try {
-    const canvas = await canvasForImage(file);
-    const rawText = await recognizeCanvas(canvas, ocrWorker);
-    onProgress?.(100);
-    canvas.width = 0;
-    canvas.height = 0;
-    return [parseLabelText(rawText)];
-  } finally {
-    await ocrWorker.terminate();
-  }
+  const canvas = await canvasForImage(file);
+  const rawText = await recognizeCanvas(canvas, ocrWorker);
+  onProgress?.(100);
+  canvas.width = 0;
+  canvas.height = 0;
+  return [{ draft: parseLabelText(rawText), file }];
 }

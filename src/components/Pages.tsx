@@ -1,8 +1,8 @@
-import { ArrowDownLeft, ArrowUpRight, ArrowUpRightFromSquare, ClipboardList, Eye, KeyRound, PackageCheck, PackageOpen, Pencil, Plus, Search, ShieldAlert, WalletCards, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { ArrowDownLeft, ArrowUpRight, ArrowUpRightFromSquare, ChevronDown, ChevronRight, ClipboardList, Download, Eye, KeyRound, PackageCheck, PackageOpen, Pencil, Plus, Printer, Search, ShieldAlert, Trash2, WalletCards, X } from "lucide-react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { clientPendingAmount, loadClientHistory } from "../lib/data";
-import type { Client, ClientBalance, LedgerEntry, ReturnRecord, Shipment, WorkspaceData } from "../lib/types";
+import type { Client, ClientBalance, LedgerEntry, ReturnRecord, Shipment, StockMovement, StockProduct, WorkspaceData } from "../lib/types";
 
 const currency = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 });
 
@@ -11,9 +11,14 @@ export function formatMoney(amount: number) {
 }
 
 export function timestampDate(value: unknown): Date | null {
-  if (value instanceof Date) return value;
-  if (value && typeof value === "object" && "toDate" in value && typeof value.toDate === "function") return value.toDate();
-  return null;
+  const date = value instanceof Date
+    ? value
+    : typeof value === "string" || typeof value === "number"
+      ? new Date(value)
+      : value && typeof value === "object" && "toDate" in value && typeof value.toDate === "function"
+        ? value.toDate()
+        : null;
+  return date && Number.isFinite(date.getTime()) ? date : null;
 }
 
 function dayMatches(value: unknown, selectedDate: string) {
@@ -26,6 +31,199 @@ function dayMatches(value: unknown, selectedDate: string) {
 export function todayInputValue() {
   const date = new Date();
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+interface AccountStatementRow {
+  id: string;
+  createdAt: Date | null;
+  description: string;
+  reference: string;
+  debit: number;
+  credit: number;
+  balance: number;
+  allocations: string[];
+  advanceCreated: number;
+  advanceUsed: number;
+  coveredByAdvance: number;
+}
+
+function buildAccountStatement(shipments: Shipment[], ledgerEntries: LedgerEntry[]) {
+  const rows: AccountStatementRow[] = [];
+  const shipmentIds = new Set(shipments.map((shipment) => shipment.id));
+
+  for (const shipment of shipments) {
+    let shipmentAmount = 0;
+    for (const [index, item] of (shipment.items ?? []).entries()) {
+      const quantity = Math.max(0, Number(item.quantity) || 0);
+      const amount = Math.max(0, Number(item.unitCost) || 0) * quantity;
+      shipmentAmount += amount;
+      if (amount <= 0) continue;
+      rows.push({
+        id: `shipment:${shipment.id}:${index}`,
+        createdAt: timestampDate(shipment.createdAt),
+        description: `${item.productName || "Product"} × ${quantity} @ ${preciseMoney(item.unitCost)}`,
+        reference: [`Order ${shipment.orderNumber}`, shipment.awb ? `AWB ${shipment.awb}` : ""].filter(Boolean).join(" · "),
+        debit: amount,
+        credit: 0,
+        balance: 0,
+        allocations: [],
+        advanceCreated: 0,
+        advanceUsed: 0,
+        coveredByAdvance: 0,
+      });
+    }
+
+    if (shipmentAmount <= 0) {
+      const charges = ledgerEntries.filter((entry) => entry.shipmentId === shipment.id && entry.type === "shipment_charge");
+      const amount = charges.reduce((sum, entry) => sum + entry.receivableDelta - (entry.walletDelta ?? 0), 0);
+      if (amount > 0) {
+        rows.push({
+          id: `shipment:${shipment.id}:charge`,
+          createdAt: timestampDate(shipment.createdAt),
+          description: `Product amount · Order ${shipment.orderNumber}`,
+          reference: shipment.awb ? `AWB ${shipment.awb}` : shipment.orderNumber,
+          debit: amount,
+          credit: 0,
+          balance: 0,
+          allocations: [],
+          advanceCreated: 0,
+          advanceUsed: 0,
+          coveredByAdvance: 0,
+        });
+      }
+    }
+  }
+
+  for (const entry of ledgerEntries) {
+    if (entry.type === "shipment_charge" && entry.shipmentId && shipmentIds.has(entry.shipmentId)) continue;
+
+    let debit = 0;
+    let credit = 0;
+    if (entry.type === "client_receipt" || entry.type === "wallet_credit") {
+      credit = Math.max(0, Number(entry.amount) || 0);
+    } else if (entry.type === "wallet_debit") {
+      debit = Math.max(0, Number(entry.amount) || 0);
+    } else {
+      const receivableDelta = Number(entry.receivableDelta) || 0;
+      const walletDelta = Number(entry.walletDelta) || 0;
+      debit = Math.max(0, receivableDelta) + Math.max(0, -walletDelta);
+      credit = Math.max(0, -receivableDelta) + Math.max(0, walletDelta);
+      if (entry.type === "shipment_charge" && debit === 0 && credit === 0) debit = Math.max(0, Number(entry.amount) || 0);
+    }
+    if (debit <= 0 && credit <= 0) continue;
+    rows.push({
+      id: `ledger:${entry.id}`,
+      createdAt: timestampDate(entry.createdAt),
+      description: entry.description || ledgerLabel(entry),
+      reference: entry.reference || entry.orderNumber || "",
+      debit,
+      credit,
+      balance: 0,
+      allocations: [],
+      advanceCreated: 0,
+      advanceUsed: 0,
+      coveredByAdvance: 0,
+    });
+  }
+
+  rows.sort((left, right) => {
+    const timeDelta = (left.createdAt?.getTime() ?? 0) - (right.createdAt?.getTime() ?? 0);
+    if (timeDelta !== 0) return timeDelta;
+    return Number(right.debit > 0) - Number(left.debit > 0);
+  });
+
+  const openDebits: Array<{ row: AccountStatementRow; remaining: number }> = [];
+  const advanceCredits: Array<{ row: AccountStatementRow; remaining: number }> = [];
+  let balance = 0;
+
+  for (const row of rows) {
+    if (row.debit > 0) {
+      let remaining = row.debit;
+      for (const advance of advanceCredits) {
+        if (remaining <= 0) break;
+        const applied = Math.min(remaining, advance.remaining);
+        if (applied <= 0) continue;
+        advance.remaining -= applied;
+        remaining -= applied;
+        row.coveredByAdvance += applied;
+        advance.row.advanceUsed += applied;
+        advance.row.allocations.push(`Advance later applied to ${row.description} (${row.reference}): ${preciseMoney(applied)}`);
+      }
+      if (remaining > 0) openDebits.push({ row, remaining });
+    }
+
+    if (row.credit > 0) {
+      let remaining = row.credit;
+      for (const due of openDebits) {
+        if (remaining <= 0) break;
+        const applied = Math.min(remaining, due.remaining);
+        if (applied <= 0) continue;
+        due.remaining -= applied;
+        remaining -= applied;
+        row.allocations.push(`Applied to ${due.row.description} (${due.row.reference}): ${preciseMoney(applied)}`);
+      }
+      if (remaining > 0) {
+        row.advanceCreated = remaining;
+        advanceCredits.push({ row, remaining });
+      }
+    }
+
+    balance += row.debit - row.credit;
+    row.balance = balance;
+  }
+
+  return {
+    rows,
+    totalDebit: rows.reduce((sum, row) => sum + row.debit, 0),
+    totalCredit: rows.reduce((sum, row) => sum + row.credit, 0),
+    closingBalance: balance,
+  };
+}
+
+const statementCurrency = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", minimumFractionDigits: 2, maximumFractionDigits: 2 });
+function preciseMoney(amount: number) { return statementCurrency.format(Number.isFinite(amount) ? amount : 0); }
+
+function escapeHtml(value: unknown) {
+  return String(value ?? "").replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    "\"": "&quot;",
+    "'": "&#39;",
+  })[character] ?? character);
+}
+
+function printAccountStatement(client: Client, statement: ReturnType<typeof buildAccountStatement>) {
+  const popup = window.open("", "_blank", "width=1000,height=800");
+  if (!popup) return false;
+  const balanceLabel = statement.closingBalance > 0
+    ? `Due from client ${preciseMoney(statement.closingBalance)}`
+    : statement.closingBalance < 0
+      ? `Advance / client credit ${preciseMoney(Math.abs(statement.closingBalance))}`
+      : "Settled";
+  const rows = statement.rows.map((row) => {
+    const runningBalance = row.balance > 0
+      ? `Due ${preciseMoney(row.balance)}`
+      : row.balance < 0
+        ? `Advance ${preciseMoney(Math.abs(row.balance))}`
+        : "Settled";
+    const allocations = [
+      ...row.allocations,
+      row.advanceCreated > 0 ? `Advance created: ${preciseMoney(row.advanceCreated)}` : "",
+      row.coveredByAdvance > 0 ? `Covered by previous advance: ${preciseMoney(row.coveredByAdvance)}` : "",
+    ].filter(Boolean).map(escapeHtml).join("<br>");
+    return `<tr><td>${escapeHtml(formatDateTime(row.createdAt))}</td><td>${escapeHtml(row.description)}${allocations ? `<small>${allocations}</small>` : ""}</td><td>${escapeHtml(row.reference || "—")}</td><td class="amount">${row.debit > 0 ? escapeHtml(preciseMoney(row.debit)) : "—"}</td><td class="amount">${row.credit > 0 ? escapeHtml(preciseMoney(row.credit)) : "—"}</td><td class="amount">${escapeHtml(runningBalance)}</td></tr>`;
+  }).join("");
+  popup.document.open();
+  popup.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Account statement - ${escapeHtml(client.businessName || client.name)}</title><style>
+    @page{size:A4;margin:16mm}body{font:13px Arial,sans-serif;color:#1c2633;margin:0}header{border-bottom:2px solid #253b52;padding-bottom:14px;margin-bottom:18px}h1{font-size:22px;margin:0 0 5px}h2{font-size:17px;margin:0;color:#526174}.meta{display:grid;grid-template-columns:1fr 1fr;gap:6px 24px;margin:18px 0}.summary{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:18px 0}.summary div{border:1px solid #d5dce5;border-radius:6px;padding:10px}.summary small{display:block;color:#526174;margin-bottom:4px}.summary strong{font-size:15px}table{width:100%;border-collapse:collapse;font-size:11px}th,td{border-bottom:1px solid #dfe4ea;padding:8px 6px;text-align:left;vertical-align:top}th{background:#f2f5f8}.amount{text-align:right;white-space:nowrap}td small{display:block;color:#526174;line-height:1.5;margin-top:4px}.note{margin-top:18px;color:#526174;font-size:11px}.actions{margin:0 0 16px}.actions button{padding:9px 14px}@media print{.actions{display:none}}
+    </style></head><body><div class="actions"><button onclick="window.print()">Print / Save as PDF</button></div><header><h1>Parcel Desk</h1><h2>Client account statement · All available history</h2></header><div class="meta"><div><strong>Client:</strong> ${escapeHtml(client.businessName || client.name)}</div><div><strong>Meesho panel:</strong> ${escapeHtml(client.panelName)}</div><div><strong>Contact:</strong> ${escapeHtml(client.contactName || client.name)}</div><div><strong>Email:</strong> ${escapeHtml(client.email || "—")}</div><div><strong>Generated:</strong> ${escapeHtml(formatDateTime(new Date()))}</div><div><strong>Period:</strong> All available account history</div></div><div class="summary"><div><small>Total debits · product charges</small><strong>${escapeHtml(preciseMoney(statement.totalDebit))}</strong></div><div><small>Total credits · payments and advances</small><strong>${escapeHtml(preciseMoney(statement.totalCredit))}</strong></div><div><small>Closing balance</small><strong>${escapeHtml(balanceLabel)}</strong></div></div><table><thead><tr><th>Date / time</th><th>Product / payment details</th><th>Order / reference</th><th class="amount">Debit</th><th class="amount">Credit</th><th class="amount">Balance</th></tr></thead><tbody>${rows || `<tr><td colspan="6">No account activity is recorded.</td></tr>`}</tbody><tfoot><tr><th colspan="3">Totals</th><th class="amount">${escapeHtml(preciseMoney(statement.totalDebit))}</th><th class="amount">${escapeHtml(preciseMoney(statement.totalCredit))}</th><th class="amount">${escapeHtml(balanceLabel)}</th></tr></tfoot></table><p class="note">Payments are applied to the oldest unpaid product charges first. Any extra payment is shown as advance / client credit. This is an account statement, not a GST tax invoice.</p></body></html>`);
+  popup.document.close();
+  window.setTimeout(() => {
+    popup.focus();
+    popup.print();
+  }, 250);
+  return true;
 }
 
 export function DashboardPage({ clients, balances, shipments, returns, ledgerEntries, dailyActivity, dailyLoading = false, selectedDate, onDateChange, onGoOrders, profileRole = "admin" }: {
@@ -69,7 +267,7 @@ export function DashboardPage({ clients, balances, shipments, returns, ledgerEnt
           <h3>Recent account activity</h3>
           <div className="table-wrap">
             <table className="data-table">
-              <thead><tr><th>Activity</th><th>Details</th><th>Cash movement</th><th>Date</th></tr></thead>
+              <thead><tr><th>Activity</th><th>Details</th><th>Cash movement</th><th>Recorded</th></tr></thead>
               <tbody>
                 {recentEntries.map((entry) => (
                   <tr key={entry.id}>
@@ -77,7 +275,7 @@ export function DashboardPage({ clients, balances, shipments, returns, ledgerEnt
                     <td className={entry.cashDelta < 0 ? "money-negative" : entry.cashDelta > 0 ? "money-positive" : ""}>
                       {entry.cashDelta ? `${entry.cashDelta > 0 ? "+" : "−"}${formatMoney(Math.abs(entry.cashDelta))}` : "—"}
                     </td>
-                    <td>{formatDate(entry.createdAt)}</td>
+                    <td>{formatDateTime(entry.createdAt)}</td>
                   </tr>
                 ))}
                 {!recentEntries.length ? <tr><td colSpan={4}>No account activity yet.</td></tr> : null}
@@ -116,17 +314,17 @@ export function DashboardPage({ clients, balances, shipments, returns, ledgerEnt
   </div>;
 }
 
-export function OrdersPage({ shipments, clients, canManage, canUpload = canManage, profileRole = "admin", search, onSearch, onUpload, onEdit, onDelete }: {
+export function OrdersPage({ shipments, clients, canManage, canUpload = canManage, search, onSearch, onUpload, onEdit, onDelete, onDownloadLabel }: {
   shipments: Shipment[];
   clients: Client[];
   canManage: boolean;
   canUpload?: boolean;
-  profileRole?: string;
   search: string;
   onSearch: (value: string) => void;
   onUpload: () => void;
   onEdit: (shipment: Shipment) => void;
   onDelete?: (shipment: Shipment) => void;
+  onDownloadLabel: (shipment: Shipment) => void;
 }) {
   const filtered = useMemo(() => {
     const needle = search.trim().toLowerCase();
@@ -140,27 +338,108 @@ export function OrdersPage({ shipments, clients, canManage, canUpload = canManag
   return <div className="page-stack">
     <div className="page-toolbar"><div className="search-box"><Search size={17} /><input aria-label="Search orders" placeholder="Search order, AWB, SKU or customer" value={search} onChange={(event) => onSearch(event.target.value)} /></div>{canUpload ? <button className="button button-primary" type="button" onClick={onUpload}><Plus size={17} />Upload label</button> : null}</div>
     <section className="panel-card table-panel"><div className="panel-heading"><div><h3>Shipment ledger</h3><p>{filtered.length} shipment{filtered.length === 1 ? "" : "s"} · order details and tracking IDs</p></div><span className="date-range-chip">Latest activity</span></div>
-      <div className="table-wrap"><table className="data-table"><thead><tr><th>Order / customer</th><th>Product</th><th>Client / panel</th><th>AWB</th><th>{profileRole === "client" ? "Product amount" : "Invoice (ref)"}</th><th>Added</th><th>Action</th></tr></thead><tbody>
+      <div className="table-wrap"><table className="data-table"><thead><tr><th>Order / customer</th><th>Product</th><th>Client / panel</th><th>AWB</th><th>Product amount</th><th>Action</th></tr></thead><tbody>
         {filtered.map((shipment) => {
           const client = clients.find((row) => row.id === shipment.clientId);
           const productAmount = (shipment.items ?? []).reduce((sum, item) => sum + Math.max(0, Number(item.unitCost) || 0) * Math.max(0, Number(item.quantity) || 0), 0);
+          const invoiceAmount = Number(shipment.invoiceTotal);
+          const amountToShow = productAmount || (Number.isFinite(invoiceAmount) ? invoiceAmount : 0);
+          const customerName = /^[A-Z]{1,3}$/.test(shipment.customerName.trim()) ? "Name needs review" : shipment.customerName || "Customer not captured";
+          const hasLabel = Boolean(shipment.labelPath || shipment.labelUrl);
           return <tr key={shipment.id}>
-            <td><div className="table-primary">{shipment.customerName || "Customer not captured"}</div><div className="table-secondary">{shipment.orderNumber}{shipment.subOrderNumber ? ` · ${shipment.subOrderNumber}` : ""}</div><div className="table-tertiary record-id-text" title={shipment.id}>Order record ID · {shipment.id}</div><div className="table-tertiary truncate-address">{shipment.customerAddress}</div></td>
+            <td><div className="table-primary">{customerName}</div><div className="table-secondary">{shipment.orderNumber}{shipment.subOrderNumber ? ` · ${shipment.subOrderNumber}` : ""}</div><div className="table-tertiary">{formatDateTime(shipment.createdAt)}</div><div className="table-tertiary truncate-address">{shipment.customerAddress}</div></td>
             <td><div className="table-primary">{shipment.items[0]?.productName ?? "—"}</div><div className="table-secondary">{shipment.items[0]?.sku || "No SKU"}{shipment.items.length > 1 ? ` · +${shipment.items.length - 1} more` : ""} · Qty {shipment.items.reduce((sum, item) => sum + item.quantity, 0)}</div></td>
-            <td><div className="table-primary">{client?.name ?? shipment.clientName ?? "Unknown client"}</div><div className="table-secondary">{client?.panelName ?? ""}</div></td>
+            <td><div className="table-primary">{client?.businessName || client?.name || shipment.clientName || "Unknown client"}</div><div className="table-secondary">{client?.panelName || client?.name || ""}</div></td>
             <td><span className="mono-chip">{shipment.awb}</span>{shipment.courier ? <div className="table-secondary">{shipment.courier}</div> : null}</td>
-            <td>{formatMoney(profileRole === "client" ? productAmount : shipment.invoiceTotal)}</td>
-            <td>{formatDate(shipment.createdAt)}</td>
-            <td>{canManage ? <div className="table-actions-stack"><button className="button button-secondary button-small" type="button" onClick={() => onEdit(shipment)}><Pencil size={13} />Edit</button>{onDelete ? <button className="button button-secondary button-small danger-button" type="button" onClick={() => onDelete(shipment)}><X size={13} />Delete</button> : null}</div> : "—"}</td>
+            <td>{formatMoney(amountToShow)}</td>
+            <td><div className="table-actions-stack"><button className="button button-secondary button-small" type="button" onClick={() => onDownloadLabel(shipment)} disabled={!hasLabel} title={hasLabel ? "Download this shipment label" : "No label file is saved for this shipment"}><Download size={13} />{hasLabel ? "Download label" : "Label unavailable"}</button>{canManage ? <button className="button button-secondary button-small" type="button" onClick={() => onEdit(shipment)}><Pencil size={13} />Edit</button> : null}{onDelete ? <button className="button button-secondary button-small danger-button" type="button" onClick={() => onDelete(shipment)}><X size={13} />Delete</button> : null}</div></td>
           </tr>;
         })}
-        {filtered.length === 0 ? <tr><td colSpan={7}><EmptyState title="No shipments match" text={shipments.length ? "Try another search." : "Upload a label to create the first shipment."} action={canUpload && shipments.length === 0 ? onUpload : undefined} /></td></tr> : null}
+        {filtered.length === 0 ? <tr><td colSpan={6}><EmptyState title="No shipments match" text={shipments.length ? "Try another search." : "Upload a label to create the first shipment."} action={canUpload && shipments.length === 0 ? onUpload : undefined} /></td></tr> : null}
       </tbody></table></div>
     </section>
   </div>;
 }
 
-export function ReturnsPage({ returns, clients, canManage, profileRole, onAdd, onView, onShare, onClaimUpdate }: {
+export function StockPage({ products, movements, loading = false, selectedDate, onDateChange, onAddStock, onRestock }: {
+  products: StockProduct[];
+  movements: StockMovement[];
+  loading?: boolean;
+  selectedDate: string;
+  onDateChange: (value: string) => void;
+  onAddStock: (product?: StockProduct) => void;
+  onRestock: (product: StockProduct) => void;
+}) {
+  const received = movements.filter((movement) => movement.movementType === "stock_in");
+  const dispatched = movements.filter((movement) => movement.movementType === "shipment_out");
+  const unitsReceived = received.reduce((sum, movement) => sum + movement.quantityDelta, 0);
+  const unitsDispatched = dispatched.reduce((sum, movement) => sum + Math.abs(movement.quantityDelta), 0);
+  const dailyMargin = dispatched.reduce((sum, movement) => sum + Math.abs(movement.quantityDelta) * movement.marginPerUnit, 0);
+  const dailyByProduct = new Map<string, { received: number; dispatched: number }>();
+  for (const movement of movements) {
+    const totals = dailyByProduct.get(movement.stockProductId) ?? { received: 0, dispatched: 0 };
+    if (movement.movementType === "stock_in") totals.received += movement.quantityDelta;
+    else totals.dispatched += Math.abs(movement.quantityDelta);
+    dailyByProduct.set(movement.stockProductId, totals);
+  }
+  const currentUnits = products.reduce((sum, product) => sum + product.quantityOnHand, 0);
+  const stockValue = products.reduce((sum, product) => sum + Math.max(0, product.quantityOnHand) * product.unitPurchaseCost, 0);
+
+  return <div className="page-stack">
+    <div className="page-toolbar">
+      <div className="toolbar-description"><span className="eyebrow">ADMIN-ONLY INVENTORY</span><strong>Stock reduces when an order is marked dispatched. Negative stock is allowed and flagged.</strong></div>
+      <div className="stock-toolbar-actions"><label className="date-field"><span>Movement date</span><input className="input" type="date" value={selectedDate} onChange={(event) => onDateChange(event.target.value)} /></label><button className="button button-primary" type="button" onClick={() => onAddStock()}><Plus size={16} />Receive stock</button></div>
+    </div>
+    <div className="stat-grid">
+      <StatCard label="Units on hand" value={currentUnits.toLocaleString("en-IN")} detail={`${products.length} tracked products`} icon={<PackageOpen size={19} />} tone={currentUnits < 0 ? "rose" : "blue"} />
+      <StatCard label="Stock received" value={unitsReceived.toLocaleString("en-IN")} detail="Units added on selected date" icon={<ArrowDownLeft size={19} />} tone="green" />
+      <StatCard label="Stock dispatched" value={unitsDispatched.toLocaleString("en-IN")} detail="Units deducted on selected date" icon={<ArrowUpRight size={19} />} tone="amber" />
+      <StatCard label="Internal margin" value={formatMoney(dailyMargin)} detail="Fixed margin on dispatched units · admin only" icon={<WalletCards size={19} />} tone="violet" />
+    </div>
+    <section className="panel-card table-panel">
+      <div className="panel-heading"><div><h3>Product stock</h3><p>Purchase cost and margin stay private to administrators. Current stock value: {formatMoney(stockValue)}.</p></div></div>
+      <div className="table-wrap"><table className="data-table"><thead><tr><th>Product / SKU</th><th>On hand</th><th>Purchase cost / unit</th><th>Margin / unit</th><th>Stock value</th><th>Received on date</th><th>Dispatched on date</th><th>Action</th></tr></thead><tbody>
+        {products.map((product) => {
+          const daily = dailyByProduct.get(product.id) ?? { received: 0, dispatched: 0 };
+          return <tr key={product.id}>
+            <td><div className="table-primary">{product.productName}</div><div className="table-secondary">{product.sku || "No SKU"}</div></td>
+            <td className={product.quantityOnHand <= 0 ? "money-negative" : ""}>{product.quantityOnHand <= 0 ? `${product.quantityOnHand} · OUT OF STOCK` : product.quantityOnHand}</td>
+            <td>{formatMoney(product.unitPurchaseCost)}</td><td>{formatMoney(product.marginPerUnit)}</td>
+            <td>{formatMoney(Math.max(0, product.quantityOnHand) * product.unitPurchaseCost)}</td>
+            <td>{daily.received}</td><td className={product.quantityOnHand < 0 && daily.dispatched > 0 ? "money-negative" : ""}>{daily.dispatched}</td>
+            <td><button className="button button-secondary button-small" type="button" onClick={() => onRestock(product)}><Plus size={13} />Receive stock</button></td>
+          </tr>;
+        })}
+        {!products.length ? <tr><td colSpan={8}>{loading ? "Loading stock…" : <EmptyState title="No stock recorded" text="Add a product, opening quantity, purchase cost and internal margin to begin." action={() => onAddStock()} />}</td></tr> : null}
+      </tbody></table></div>
+    </section>
+    <section className="panel-card table-panel">
+      <div className="panel-heading"><div><h3>Stock movements</h3><p>{movements.length} movement{movements.length === 1 ? "" : "s"} on {formatInputDate(selectedDate)}.</p></div></div>
+      <div className="table-wrap"><table className="data-table"><thead><tr><th>Recorded</th><th>Movement</th><th>Product</th><th>Quantity</th><th>Purchase cost / unit</th><th>Internal margin / unit</th><th>Order / note</th></tr></thead><tbody>
+        {movements.map((movement) => <tr key={movement.id}>
+          <td>{formatDateTime(movement.createdAt)}</td>
+          <td>{movement.movementType === "stock_in" ? "Stock received" : "Shipment dispatched"}</td>
+          <td><div className="table-primary">{movement.productName}</div><div className="table-secondary">{movement.sku || "No SKU"}</div></td>
+          <td className={movement.quantityDelta < 0 ? "money-negative" : "money-positive"}>{movement.quantityDelta > 0 ? `+${movement.quantityDelta}` : movement.quantityDelta}</td>
+          <td>{formatMoney(movement.unitPurchaseCost)}</td><td>{formatMoney(movement.marginPerUnit)}</td><td>{movement.note || "—"}</td>
+        </tr>)}
+        {!movements.length ? <tr><td colSpan={7}>{loading ? "Loading stock movements…" : "No stock movements for this date."}</td></tr> : null}
+      </tbody></table></div>
+    </section>
+  </div>;
+}
+
+function normalizedReturnCode(value: string) {
+  return value.replace(/[^a-z0-9]/gi, "").toUpperCase();
+}
+
+function returnIdentity(record: ReturnRecord) {
+  const shipmentKey = record.shipmentId || normalizedReturnCode(record.awb) || record.id;
+  const trackingKey = normalizedReturnCode(record.returnAwb ?? "") || normalizedReturnCode(record.awb) || record.id;
+  return `${record.clientId}:${shipmentKey}:${trackingKey}`;
+}
+
+export function ReturnsPage({ returns, clients, canManage, profileRole, onAdd, onView, onShare, onClaimUpdate, onDelete }: {
   returns: ReturnRecord[];
   clients: Client[];
   canManage: boolean;
@@ -169,20 +448,58 @@ export function ReturnsPage({ returns, clients, canManage, profileRole, onAdd, o
   onView: (record: ReturnRecord, fileIndex: number) => void;
   onShare: (record: ReturnRecord) => void;
   onClaimUpdate: (id: string, status: ReturnRecord["claimStatus"]) => void;
+  onDelete?: (record: ReturnRecord) => void;
 }) {
+  const clientSummaries = useMemo(() => {
+    const grouped = new Map<string, { records: number; uniqueReturns: Map<string, ReturnRecord> }>();
+    for (const record of returns) {
+      const summary = grouped.get(record.clientId) ?? { records: 0, uniqueReturns: new Map<string, ReturnRecord>() };
+      summary.records += 1;
+      const key = returnIdentity(record);
+      const existing = summary.uniqueReturns.get(key);
+      if (!existing || record.quantity > existing.quantity) summary.uniqueReturns.set(key, record);
+      grouped.set(record.clientId, summary);
+    }
+    return Array.from(grouped, ([clientId, summary]) => ({
+      clientId,
+      records: summary.records,
+      uniqueReturns: summary.uniqueReturns.size,
+      units: Array.from(summary.uniqueReturns.values()).reduce((sum, record) => sum + Math.max(0, Number(record.quantity) || 0), 0),
+    })).sort((left, right) => right.uniqueReturns - left.uniqueReturns);
+  }, [returns]);
+  const duplicateCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const record of returns) {
+      const key = returnIdentity(record);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  }, [returns]);
+  const uniqueReturnCount = clientSummaries.reduce((sum, summary) => sum + summary.uniqueReturns, 0);
+
   return <div className="page-stack">
     <div className="page-toolbar"><div className="toolbar-description"><span className="eyebrow">REVERSE LOGISTICS</span><strong>Returns and RTO are tracked separately from delivered orders.</strong></div>{canManage ? <button className="button button-primary" type="button" onClick={onAdd}><Plus size={17} />Record return</button> : null}</div>
-    <section className="panel-card table-panel"><div className="panel-heading"><div><h3>Return inspections</h3><p>{returns.length} record{returns.length === 1 ? "" : "s"} · {returns.filter((record) => record.condition === "quarantine").length} waiting for inspection</p></div><span className="date-range-chip">Evidence is private</span></div>
-      <div className="table-wrap"><table className="data-table"><thead><tr><th>Order / AWB</th><th>Product / client</th><th>Condition</th><th>Evidence</th><th>Claim</th><th>Received</th></tr></thead><tbody>
+    <section className="panel-card table-panel"><div className="panel-heading"><div><h3>Returns by client</h3><p>{uniqueReturnCount} unique return tracking record{uniqueReturnCount === 1 ? "" : "s"} · duplicate scans are counted once</p></div></div>
+      <div className="table-wrap"><table className="data-table"><thead><tr><th>Client / panel</th><th>Inspection records</th><th>Unique returns</th><th>Returned units</th></tr></thead><tbody>
+        {clientSummaries.map((summary) => {
+          const client = clients.find((row) => row.id === summary.clientId);
+          return <tr key={summary.clientId}><td><div className="table-primary">{client?.businessName || client?.name || "Client"}</div><div className="table-secondary">{client?.panelName ?? ""}</div></td><td>{summary.records}</td><td>{summary.uniqueReturns}</td><td>{summary.units}</td></tr>;
+        })}
+        {!clientSummaries.length ? <tr><td colSpan={4}>No returns have been recorded.</td></tr> : null}
+      </tbody></table></div>
+    </section>
+    <section className="panel-card table-panel"><div className="panel-heading"><div><h3>Return inspections</h3><p>{returns.length} inspection record{returns.length === 1 ? "" : "s"} · {uniqueReturnCount} unique AWBs · {returns.filter((record) => record.condition === "quarantine").length} records waiting for inspection</p></div><span className="date-range-chip">Evidence is private</span></div>
+      <div className="table-wrap"><table className="data-table"><thead><tr><th>Order / AWB</th><th>Product / client</th><th>Condition</th><th>Evidence</th><th>Claim</th><th>Received</th>{onDelete ? <th>Action</th> : null}</tr></thead><tbody>
         {returns.map((record) => {
           const client = clients.find((row) => row.id === record.clientId);
-          return <tr key={record.id}><td><div className="table-primary">{record.orderNumber}</div><div className="table-secondary">AWB {record.awb}{record.returnAwb ? ` · Return ${record.returnAwb}` : ""}</div></td>
+          const isDuplicate = (duplicateCounts.get(returnIdentity(record)) ?? 0) > 1;
+          return <tr key={record.id} className={isDuplicate ? "return-duplicate-row" : ""}><td><div className="table-primary">{record.orderNumber}</div><div className="table-secondary">AWB {record.awb}{record.returnAwb ? ` · Return ${record.returnAwb}` : ""}</div>{isDuplicate ? <div className="table-tertiary">Duplicate tracking record</div> : null}</td>
             <td><div className="table-primary">{record.productName}</div><div className="table-secondary">{client?.name ?? "Client"} · Qty {record.quantity}</div><div className="table-tertiary">{record.reason || "No reason recorded"}</div></td>
             <td><span className={`condition-pill condition-${record.condition}`}>{conditionLabel(record.condition)}</span></td>
             <td><div className="evidence-buttons">{record.evidence.map((file, index) => <button key={file.path} className="button button-ghost button-small" type="button" onClick={() => onView(record, index)}>{file.contentType.startsWith("video/") ? "Video" : "Photo"} {index + 1}</button>)}{record.evidence.length === 0 ? <span className="table-secondary">No evidence</span> : null}</div>{canManage ? <button className={`share-button ${record.sharedWithClient ? "is-shared" : ""}`} type="button" onClick={() => onShare(record)}>{record.sharedWithClient ? "Visible to client" : "Share with client"}</button> : profileRole === "client" ? <span className="table-secondary">Shared with your panel</span> : null}</td>
-            <td>{canManage ? <select className={`claim-select claim-${record.claimStatus}`} value={record.claimStatus} onChange={(event) => onClaimUpdate(record.id, event.target.value as ReturnRecord["claimStatus"])} aria-label={`Claim status for order ${record.orderNumber}`}><option value="not_raised">Not raised</option><option value="raised">Raised</option><option value="approved">Approved</option><option value="rejected">Rejected</option></select> : <span className={`condition-pill condition-${record.claimStatus}`}>{record.claimStatus.replace("_", " ")}</span>}{record.claimAmount > 0 ? <div className="table-secondary">{formatMoney(record.claimAmount)}</div> : null}</td><td>{formatDate(record.createdAt)}</td></tr>;
+            <td>{canManage ? <select className={`claim-select claim-${record.claimStatus}`} value={record.claimStatus} onChange={(event) => onClaimUpdate(record.id, event.target.value as ReturnRecord["claimStatus"])} aria-label={`Claim status for order ${record.orderNumber}`}><option value="not_raised">Not raised</option><option value="raised">Raised</option><option value="approved">Approved</option><option value="rejected">Rejected</option></select> : <span className={`condition-pill condition-${record.claimStatus}`}>{record.claimStatus.replace("_", " ")}</span>}{record.claimAmount > 0 ? <div className="table-secondary">{formatMoney(record.claimAmount)}</div> : null}</td><td>{formatDate(record.createdAt)}</td>{onDelete ? <td><button className="button button-secondary button-small danger-button" type="button" onClick={() => onDelete(record)} aria-label={`Delete return record for AWB ${record.awb}`}><Trash2 size={14} />Delete</button></td> : null}</tr>;
         })}
-        {returns.length === 0 ? <tr><td colSpan={6}><EmptyState title="No returns recorded" text={profileRole === "client" ? "Shared return inspections will appear here." : "Record the parcel when it comes back, then attach its photos and unboxing video."} action={canManage ? onAdd : undefined} /></td></tr> : null}
+        {returns.length === 0 ? <tr><td colSpan={onDelete ? 7 : 6}><EmptyState title="No returns recorded" text={profileRole === "client" ? "Shared return inspections will appear here." : "Scan the original AWB to load its client and order details, then record the return."} action={canManage ? onAdd : undefined} /></td></tr> : null}
       </tbody></table></div>
     </section>
   </div>;
@@ -223,6 +540,7 @@ function ClientDetailsModal({ client, shipments, ledgerEntries, clientBalance, c
   const [fullHistory, setFullHistory] = useState<{ shipments: Shipment[]; ledgerEntries: LedgerEntry[] } | null>(null);
   const [historyLoading, setHistoryLoading] = useState(!demoClient);
   const [historyError, setHistoryError] = useState("");
+  const [statementError, setStatementError] = useState("");
 
   useEffect(() => {
     if (demoClient) return;
@@ -261,6 +579,7 @@ function ClientDetailsModal({ client, shipments, ledgerEntries, clientBalance, c
   }, [allShipments]);
   const totalUnits = products.reduce((sum, product) => sum + product.quantity, 0);
   const totalProductAmount = products.reduce((sum, product) => sum + product.amount, 0);
+  const accountStatement = useMemo(() => buildAccountStatement(allShipments, allLedgerEntries), [allShipments, allLedgerEntries]);
   const deliveredCount = allShipments.filter((shipment) => shipment.status === "delivered").length;
   const returnCount = allShipments.filter((shipment) => ["rto", "return_initiated", "returned"].includes(shipment.status)).length;
   const dueFromClient = clientPendingAmount(client.id, allShipments, clientBalance ? [clientBalance] : []);
@@ -274,7 +593,7 @@ function ClientDetailsModal({ client, shipments, ledgerEntries, clientBalance, c
           <div><small>Label orders</small><strong>{allShipments.length}</strong></div>
           <div><small>Products shipped</small><strong>{totalUnits}</strong></div>
           <div><small>Product amount</small><strong>{formatMoney(totalProductAmount)}</strong></div>
-          <div><small>Prepaid wallet</small><strong className={(clientBalance?.walletBalance ?? 0) < 0 ? "money-negative" : ""}>{formatMoney(clientBalance?.walletBalance ?? 0)}</strong></div>
+          <div><small>{dueFromClient < 0 ? "Client advance" : dueFromClient > 0 ? "Pending from client" : "Account balance"}</small><strong className={dueFromClient > 0 ? "money-negative" : dueFromClient < 0 ? "money-positive" : ""}>{formatMoney(Math.abs(dueFromClient))}</strong></div>
           <div><small>Delivered</small><strong>{deliveredCount}</strong></div>
           <div><small>RTO / returned</small><strong>{returnCount}</strong></div>
         </div>
@@ -295,8 +614,25 @@ function ClientDetailsModal({ client, shipments, ledgerEntries, clientBalance, c
         {historyLoading ? <p className="client-history-status" role="status">Loading full order and payment history…</p> : null}
         {historyError ? <p className="client-history-error" role="alert">Full history could not be loaded. Showing the records already loaded: {historyError}</p> : null}
         <section className="client-detail-section"><h3>Products shipped ({products.length} product{products.length === 1 ? "" : "s"})</h3><div className="table-wrap client-history-table"><table className="data-table"><thead><tr><th>Product</th><th>Units</th><th>Product amount</th></tr></thead><tbody>{products.map((product) => <tr key={`${product.sku}:${product.productName}`}><td>{product.productName}</td><td>{product.quantity}</td><td>{formatMoney(product.amount)}</td></tr>)}{!products.length ? <tr><td colSpan={3}>No products shipped yet.</td></tr> : null}{products.length ? <tr><td><strong>Total</strong></td><td><strong>{totalUnits}</strong></td><td><strong>{formatMoney(totalProductAmount)}</strong></td></tr> : null}</tbody></table></div></section>
+        <section className="client-detail-section account-statement-section">
+          <div className="statement-heading"><div><h3>Debit / credit statement</h3><p>All available history · payments apply to the oldest unpaid product charges first; extra remains as advance.</p></div><button className="button button-secondary button-small" type="button" disabled={historyLoading} onClick={() => { setStatementError(""); if (!printAccountStatement(client, accountStatement)) setStatementError("Allow pop-ups in your browser to print or save this statement as PDF."); }}><Printer size={14} />{historyLoading ? "Loading history…" : "Print / Save PDF"}</button></div>
+          {statementError ? <p className="client-history-error" role="alert">{statementError}</p> : null}
+          <div className="client-statement-summary">
+            <div><small>Total debits · product charges</small><strong>{preciseMoney(accountStatement.totalDebit)}</strong></div>
+            <div><small>Total credits · payments / advances</small><strong>{preciseMoney(accountStatement.totalCredit)}</strong></div>
+            <div><small>{accountStatement.closingBalance > 0 ? "Pending from client" : accountStatement.closingBalance < 0 ? "Client advance" : "Balance"}</small><strong className={accountStatement.closingBalance > 0 ? "money-negative" : accountStatement.closingBalance < 0 ? "money-positive" : ""}>{preciseMoney(Math.abs(accountStatement.closingBalance))}{accountStatement.closingBalance === 0 ? " · Settled" : ""}</strong></div>
+          </div>
+          <div className="table-wrap client-history-table"><table className="data-table"><thead><tr><th>Date / time</th><th>Product / payment details</th><th>Order / reference</th><th>Debit</th><th>Credit</th><th>Due / advance balance</th></tr></thead><tbody>
+            {accountStatement.rows.map((row) => {
+              const balanceText = row.balance > 0 ? `Due ${preciseMoney(row.balance)}` : row.balance < 0 ? `Advance ${preciseMoney(Math.abs(row.balance))}` : "Settled";
+              const notes = [...row.allocations, row.advanceCreated > 0 ? `Advance created: ${preciseMoney(row.advanceCreated)}` : "", row.coveredByAdvance > 0 ? `Covered by previous advance: ${preciseMoney(row.coveredByAdvance)}` : ""].filter(Boolean);
+              return <tr key={row.id}><td>{formatDateTime(row.createdAt)}</td><td><div className="table-primary">{row.description}</div>{notes.map((note, index) => <div className="table-secondary" key={`${row.id}-allocation-${index}`}>{note}</div>)}</td><td>{row.reference || "—"}</td><td className={row.debit > 0 ? "money-negative" : ""}>{row.debit > 0 ? preciseMoney(row.debit) : "—"}</td><td className={row.credit > 0 ? "money-positive" : ""}>{row.credit > 0 ? preciseMoney(row.credit) : "—"}</td><td className={row.balance > 0 ? "money-negative" : row.balance < 0 ? "money-positive" : ""}>{balanceText}</td></tr>;
+            })}
+            {!accountStatement.rows.length ? <tr><td colSpan={6}>No debit or credit activity is recorded.</td></tr> : null}
+          </tbody><tfoot><tr><th colSpan={3}>Total</th><th>{preciseMoney(accountStatement.totalDebit)}</th><th>{preciseMoney(accountStatement.totalCredit)}</th><th>{accountStatement.closingBalance > 0 ? `Due ${preciseMoney(accountStatement.closingBalance)}` : accountStatement.closingBalance < 0 ? `Advance ${preciseMoney(Math.abs(accountStatement.closingBalance))}` : "Settled"}</th></tr></tfoot></table></div>
+        </section>
         <section className="client-detail-section"><h3>All shipments ({allShipments.length})</h3><div className="table-wrap client-history-table"><table className="data-table"><thead><tr><th>Order / customer</th><th>Product</th><th>Tracking ID</th><th>Product amount</th><th>Status</th></tr></thead><tbody>{orderedShipments.map((shipment) => <tr key={shipment.id}><td><div className="table-primary">{shipment.orderNumber}</div><div className="table-secondary">{shipment.customerName || "Customer not captured"}</div></td><td>{shipment.items.map((item) => `${item.productName} × ${item.quantity}`).join(", ") || "—"}</td><td><span className="mono-chip">{shipment.awb}</span></td><td>{formatMoney(shipment.items.reduce((sum, item) => sum + item.unitCost * item.quantity, 0))}</td><td><StatusPill status={shipment.status} /></td></tr>)}{!orderedShipments.length ? <tr><td colSpan={5}>No shipments yet.</td></tr> : null}</tbody></table></div></section>
-        <section className="client-detail-section"><h3>All payments and account changes ({allLedgerEntries.length})</h3><div className="table-wrap client-history-table"><table className="data-table"><thead><tr><th>Entry</th><th>Details</th><th>Account effect</th><th>Date</th></tr></thead><tbody>{orderedEntries.map((entry) => {
+        <section className="client-detail-section"><h3>All payments and account changes ({allLedgerEntries.length})</h3><div className="table-wrap client-history-table"><table className="data-table"><thead><tr><th>Entry</th><th>Details</th><th>Account effect</th><th>Recorded</th></tr></thead><tbody>{orderedEntries.map((entry) => {
           const effects = [
             entry.cashDelta ? `Cash ${entry.cashDelta > 0 ? "+" : "−"}${formatMoney(Math.abs(entry.cashDelta))}` : "",
             entry.payableDelta ? `Due to client ${entry.payableDelta > 0 ? "+" : "−"}${formatMoney(Math.abs(entry.payableDelta))}` : "",
@@ -304,31 +640,169 @@ function ClientDetailsModal({ client, shipments, ledgerEntries, clientBalance, c
             entry.walletDelta ? `Wallet ${entry.walletDelta > 0 ? "+" : "−"}${formatMoney(Math.abs(entry.walletDelta))}` : "",
           ].filter(Boolean).join(" · ") || "No balance change";
           const effectClass = entry.cashDelta < 0 ? "money-negative" : entry.cashDelta > 0 || entry.receivableDelta > 0 ? "money-positive" : "";
-          return <tr key={entry.id}><td>{ledgerLabel(entry)}</td><td>{entry.description}</td><td className={effectClass}>{effects}</td><td>{formatDate(entry.createdAt)}</td></tr>;
+          return <tr key={entry.id}><td>{ledgerLabel(entry)}</td><td>{entry.description}</td><td className={effectClass}>{effects}</td><td>{formatDateTime(entry.createdAt)}</td></tr>;
         })}{!orderedEntries.length ? <tr><td colSpan={4}>No payment entries yet.</td></tr> : null}</tbody></table></div></section>
       </div>
     </section>
   </div>;
 }
 
-export function LedgerPage({ clients, balances, shipments, entries, dailyEntries, dailyLoading = false, selectedDate, onDateChange, canAdd, onAdd, onDelete, profileRole = "admin" }: { clients: Client[]; balances: ClientBalance[]; shipments: Shipment[]; entries: LedgerEntry[]; dailyEntries?: LedgerEntry[]; dailyLoading?: boolean; selectedDate: string; onDateChange: (value: string) => void; canAdd: boolean; onAdd: () => void; onDelete?: (entry: LedgerEntry) => void; profileRole?: string }) {
+function printDailyClientBill(client: Client, selectedDate: string, shipments: Shipment[], entries: LedgerEntry[]) {
+  const popup = window.open("", "_blank", "width=1000,height=800");
+  if (!popup) return false;
+  const clientShipments = shipments.filter((shipment) => shipment.clientId === client.id && dayMatches(shipment.createdAt, selectedDate));
+  const clientEntries = entries.filter((entry) => entry.clientId === client.id && dayMatches(entry.createdAt, selectedDate));
+  const shipmentIds = new Set(clientShipments.map((shipment) => shipment.id));
+  const otherEntries = clientEntries.filter((entry) => !(entry.type === "shipment_charge" && entry.shipmentId && shipmentIds.has(entry.shipmentId)));
+  const labelLines = clientShipments.flatMap((shipment) => (shipment.items ?? []).map((item, index) => {
+    const quantity = Math.max(0, Number(item.quantity) || 0);
+    const unitCost = Math.max(0, Number(item.unitCost) || 0);
+    return {
+      id: `${shipment.id}:${index}`,
+      time: formatDateTime(shipment.createdAt),
+      product: item.productName || "Product",
+      sku: item.sku || "",
+      customer: shipment.customerName || "—",
+      reference: [shipment.orderNumber ? `Order ${shipment.orderNumber}` : "", shipment.awb ? `AWB ${shipment.awb}` : ""].filter(Boolean).join(" · ") || "—",
+      labelSaved: Boolean(shipment.labelPath || shipment.labelUrl),
+      quantity,
+      unitCost,
+      amount: quantity * unitCost,
+    };
+  }));
+  const totalLabelCharges = labelLines.reduce((sum, line) => sum + line.amount, 0);
+  const cashReceived = otherEntries.reduce((sum, entry) => sum + Math.max(0, Number(entry.cashDelta) || 0), 0);
+  const cashPaid = otherEntries.reduce((sum, entry) => sum + Math.max(0, -(Number(entry.cashDelta) || 0)), 0);
+  const shipmentRows = labelLines.map((line) => `<tr><td>${escapeHtml(line.time)}</td><td>${escapeHtml(line.product)}${line.sku ? `<small>SKU ${escapeHtml(line.sku)}</small>` : ""}</td><td>${escapeHtml(line.customer)}</td><td>${escapeHtml(line.reference)}</td><td>${line.labelSaved ? "Saved" : "Not available"}</td><td class="amount">${line.quantity}</td><td class="amount">${escapeHtml(preciseMoney(line.unitCost))}</td><td class="amount">${escapeHtml(preciseMoney(line.amount))}</td></tr>`).join("");
+  const entryRows = otherEntries.map((entry) => {
+    const effects = [
+      entry.cashDelta ? `Cash ${entry.cashDelta > 0 ? "+" : "−"}${preciseMoney(Math.abs(entry.cashDelta))}` : "",
+      entry.payableDelta ? `Payable ${entry.payableDelta > 0 ? "+" : "−"}${preciseMoney(Math.abs(entry.payableDelta))}` : "",
+      entry.receivableDelta ? `Client due ${entry.receivableDelta > 0 ? "+" : "−"}${preciseMoney(Math.abs(entry.receivableDelta))}` : "",
+      entry.walletDelta ? `Wallet ${entry.walletDelta > 0 ? "+" : "−"}${preciseMoney(Math.abs(entry.walletDelta))}` : "",
+    ].filter(Boolean);
+    return `<tr><td>${escapeHtml(formatDateTime(entry.createdAt))}</td><td>${escapeHtml(ledgerLabel(entry))}<small>${escapeHtml(entry.description || "—")}</small></td><td>${escapeHtml(entry.reference || entry.orderNumber || "—")}</td><td>${escapeHtml(effects.join(" · ") || `Entry amount ${preciseMoney(entry.amount)}`)}</td></tr>`;
+  }).join("");
+
+  popup.document.open();
+  popup.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Daily account statement - ${escapeHtml(client.businessName || client.name)} - ${escapeHtml(selectedDate)}</title><style>
+    @page{size:A4 landscape;margin:12mm}body{font:12px Arial,sans-serif;color:#1c2633;margin:0}header{border-bottom:2px solid #253b52;padding-bottom:12px;margin-bottom:16px}h1{font-size:21px;margin:0 0 5px}h2{font-size:16px;margin:0;color:#526174}.meta{display:grid;grid-template-columns:1fr 1fr;gap:6px 24px;margin:14px 0}.summary{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:14px 0 20px}.summary div{border:1px solid #d5dce5;border-radius:6px;padding:10px}.summary small{display:block;color:#526174;margin-bottom:4px}.summary strong{font-size:15px}h3{font-size:14px;margin:20px 0 8px}table{width:100%;border-collapse:collapse;font-size:10px}th,td{border-bottom:1px solid #dfe4ea;padding:7px 6px;text-align:left;vertical-align:top}th{background:#f2f5f8}.amount{text-align:right;white-space:nowrap}td small{display:block;color:#526174;margin-top:3px}.note{margin-top:16px;color:#526174;font-size:10px}.actions{margin:0 0 14px}.actions button{padding:9px 14px}@media print{.actions{display:none}}
+    </style></head><body><div class="actions"><button onclick="window.print()">Print / Save as PDF</button></div><header><h1>Parcel Desk</h1><h2>Daily client account statement · ${escapeHtml(formatInputDate(selectedDate))}</h2></header><div class="meta"><div><strong>Client:</strong> ${escapeHtml(client.businessName || client.name)}</div><div><strong>Panel:</strong> ${escapeHtml(client.panelName || "—")}</div><div><strong>Contact:</strong> ${escapeHtml(client.contactName || client.name)}</div><div><strong>Email:</strong> ${escapeHtml(client.email || "—")}</div><div><strong>Statement date:</strong> ${escapeHtml(formatInputDate(selectedDate))}</div><div><strong>Generated:</strong> ${escapeHtml(formatDateTime(new Date()))}</div></div><div class="summary"><div><small>Product charges from labels uploaded</small><strong>${escapeHtml(preciseMoney(totalLabelCharges))}</strong></div><div><small>Payments received that day</small><strong>${escapeHtml(preciseMoney(cashReceived))}</strong></div><div><small>Cash paid out that day</small><strong>${escapeHtml(preciseMoney(cashPaid))}</strong></div></div><h3>Labels / orders uploaded (${clientShipments.length})</h3><table><thead><tr><th>Date / time</th><th>Product</th><th>Customer</th><th>Order / AWB</th><th>Label file</th><th class="amount">Qty</th><th class="amount">Unit amount</th><th class="amount">Line total</th></tr></thead><tbody>${shipmentRows || `<tr><td colspan="8">No labels were uploaded for this client on this date.</td></tr>`}</tbody><tfoot><tr><th colspan="7">Total label product charges</th><th class="amount">${escapeHtml(preciseMoney(totalLabelCharges))}</th></tr></tfoot></table><h3>Money ledger entries (${otherEntries.length})</h3><table><thead><tr><th>Date / time</th><th>Entry / details</th><th>Reference</th><th>Account effect</th></tr></thead><tbody>${entryRows || `<tr><td colspan="4">No other money entries were recorded for this client on this date.</td></tr>`}</tbody></table><p class="note">This statement includes label uploads and money ledger entries recorded on the selected date. Label files remain available from Orders &amp; labels. This is an operational account statement, not a GST tax invoice.</p></body></html>`);
+  popup.document.close();
+  window.setTimeout(() => {
+    popup.focus();
+    popup.print();
+  }, 250);
+  return true;
+}
+
+type LedgerDisplayRow =
+  | { kind: "entry"; key: string; entry: LedgerEntry }
+  | { kind: "bulk"; key: string; clientId: string; entries: LedgerEntry[] };
+
+function groupLabelCharges(entries: LedgerEntry[], selectedDate: string): LedgerDisplayRow[] {
+  const groupedCharges = new Map<string, LedgerEntry[]>();
+  for (const entry of entries) {
+    if (entry.type !== "shipment_charge") continue;
+    const key = `${entry.clientId}:${selectedDate}`;
+    const group = groupedCharges.get(key) ?? [];
+    group.push(entry);
+    groupedCharges.set(key, group);
+  }
+
+  const groupedEntryIds = new Set<string>();
+  const rows: LedgerDisplayRow[] = [];
+  for (const [key, group] of groupedCharges) {
+    if (group.length < 2) continue;
+    for (const entry of group) groupedEntryIds.add(entry.id);
+    rows.push({ kind: "bulk", key: `bulk:${key}`, clientId: group[0].clientId, entries: group });
+  }
+  for (const entry of entries) {
+    if (!groupedEntryIds.has(entry.id)) rows.push({ kind: "entry", key: entry.id, entry });
+  }
+
+  return rows.sort((left, right) => {
+    const leftTime = left.kind === "entry"
+      ? timestampDate(left.entry.createdAt)?.getTime() ?? 0
+      : Math.max(...left.entries.map((entry) => timestampDate(entry.createdAt)?.getTime() ?? 0));
+    const rightTime = right.kind === "entry"
+      ? timestampDate(right.entry.createdAt)?.getTime() ?? 0
+      : Math.max(...right.entries.map((entry) => timestampDate(entry.createdAt)?.getTime() ?? 0));
+    return rightTime - leftTime;
+  });
+}
+
+export function LedgerPage({ clients, balances, shipments, dailyShipments, entries, dailyEntries, dailyLoading = false, selectedDate, onDateChange, canAdd, onAdd, onDelete, profileRole = "admin" }: { clients: Client[]; balances: ClientBalance[]; shipments: Shipment[]; dailyShipments?: Shipment[]; entries: LedgerEntry[]; dailyEntries?: LedgerEntry[]; dailyLoading?: boolean; selectedDate: string; onDateChange: (value: string) => void; canAdd: boolean; onAdd: () => void; onDelete?: (entry: LedgerEntry) => void; profileRole?: string }) {
   const isClient = profileRole === "client";
   const [clientFilter, setClientFilter] = useState("all");
+  const [statementError, setStatementError] = useState("");
+  const [expandedBulkGroups, setExpandedBulkGroups] = useState<Set<string>>(new Set());
   const filtered = (dailyEntries ?? entries.filter((entry) => dayMatches(entry.createdAt, selectedDate))).filter((entry) => clientFilter === "all" || entry.clientId === clientFilter);
+  const displayRows = groupLabelCharges(filtered, selectedDate);
+  const selectedStatementClientId = clientFilter === "all" && isClient && clients.length === 1 ? clients[0].id : clientFilter;
+  const selectedStatementClient = clients.find((client) => client.id === selectedStatementClientId);
+  const shipmentsForDate = dailyShipments ?? shipments.filter((shipment) => dayMatches(shipment.createdAt, selectedDate));
+  const entriesForDate = dailyEntries ?? entries.filter((entry) => dayMatches(entry.createdAt, selectedDate));
+  const shipmentsById = useMemo(() => new Map(shipments.map((shipment) => [shipment.id, shipment])), [shipments]);
   const cashIn = filtered.reduce((sum, entry) => sum + Math.max(entry.cashDelta, 0), 0);
   const cashOut = filtered.reduce((sum, entry) => sum + Math.max(-entry.cashDelta, 0), 0);
   const totalPayable = balances.filter((balance) => clientFilter === "all" || balance.clientId === clientFilter).reduce((sum, balance) => sum + balance.payable, 0);
   const totalReceivable = clients.filter((client) => clientFilter === "all" || client.id === clientFilter).reduce((sum, client) => sum + clientPendingAmount(client.id, shipments, balances), 0);
   const totalWallet = balances.filter((balance) => clientFilter === "all" || balance.clientId === clientFilter).reduce((sum, balance) => sum + (balance.walletBalance ?? 0), 0);
+  const renderEntryRow = (entry: LedgerEntry, nested = false) => {
+    const client = clients.find((row) => row.id === entry.clientId);
+    const shipment = entry.shipmentId ? shipmentsById.get(entry.shipmentId) : undefined;
+    const productDetails = shipment?.items.map((item) => `${item.productName || "Product"} × ${item.quantity}`).join(" · ");
+    return <tr key={entry.id} className={nested ? "ledger-bulk-detail-row" : ""}>
+      <td><div className="table-primary">{client?.name ?? "Unknown client"}</div><div className="table-secondary">{client?.panelName ?? ""}</div></td>
+      <td><div className="table-primary">{ledgerLabel(entry)}</div>{productDetails ? <div className="table-secondary">{productDetails}</div> : null}<div className="table-tertiary">{entry.description}</div>{shipment ? <div className="table-tertiary">{shipment.labelPath || shipment.labelUrl ? "Label file saved" : "Label file unavailable"}</div> : null}</td>
+      <td>{entry.reference || entry.orderNumber || "—"}</td>
+      <td className={entry.cashDelta >= 0 ? "money-positive" : "money-negative"}>{entry.cashDelta === 0 ? "—" : `${entry.cashDelta > 0 ? "+" : "−"}${formatMoney(Math.abs(entry.cashDelta))}`}</td>
+      <td>{formatDelta(entry.payableDelta)}</td>
+      <td>{formatDelta(entry.receivableDelta)}</td>
+      <td className={(entry.walletDelta ?? 0) < 0 ? "money-negative" : (entry.walletDelta ?? 0) > 0 ? "money-positive" : ""}>{formatDelta(entry.walletDelta ?? 0)}</td>
+      <td>{formatDateTime(entry.createdAt)}</td>
+      {onDelete ? <td><button className="button button-secondary button-small danger-button" type="button" onClick={() => onDelete(entry)}>Reverse</button></td> : null}
+    </tr>;
+  };
 
   return <div className="page-stack">
     <div className="page-toolbar"><div className="toolbar-description"><span className="eyebrow">{isClient ? "MY WALLET" : "CLIENT MONEY LEDGER"}</span><strong>{isClient ? "Your payout and payment history." : "Track settlements, deductions and payouts."}</strong></div>{canAdd ? <button className="button button-primary" type="button" onClick={onAdd}><Plus size={17} />Add money entry</button> : null}</div>
-    <div className="ledger-filters"><label className="filter-select"><span>Client</span><select className="input" value={clientFilter} onChange={(event) => setClientFilter(event.target.value)}><option value="all">All clients</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select></label><label className="date-field"><span>Activity date{dailyLoading ? " · updating" : ""}</span><input className="input" type="date" value={selectedDate} onChange={(event) => onDateChange(event.target.value)} /></label></div>
+    <div className="ledger-filters"><label className="filter-select"><span>Client</span><select className="input" value={clientFilter} onChange={(event) => { setClientFilter(event.target.value); setStatementError(""); }}><option value="all">All clients</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select></label><label className="date-field"><span>Activity date{dailyLoading ? " · updating" : ""}</span><input className="input" type="date" value={selectedDate} onChange={(event) => { onDateChange(event.target.value); setStatementError(""); }} /></label><button className="button button-secondary daily-bill-button" type="button" disabled={!selectedStatementClient || dailyLoading} onClick={() => { if (selectedStatementClient && !printDailyClientBill(selectedStatementClient, selectedDate, shipmentsForDate, entriesForDate)) setStatementError("Allow pop-ups in your browser to print or save this daily statement as PDF."); }}><Download size={15} />{selectedStatementClient ? "Download daily bill / PDF" : "Select a client for daily bill"}</button></div>
+    {statementError ? <p className="client-history-error" role="alert">{statementError}</p> : null}
     <div className="stat-grid stat-grid-five"><StatCard label="Received that day" value={formatMoney(cashIn)} detail={isClient ? "Payments recorded for your account" : "Cash received / settlements"} icon={<ArrowDownLeft size={19} />} tone="green" /><StatCard label="Paid that day" value={formatMoney(cashOut)} detail={isClient ? "Payouts recorded for your account" : "Cash paid out"} icon={<ArrowUpRight size={19} />} tone="rose" /><StatCard label={isClient ? "Available for payout" : "Current due to clients"} value={formatMoney(totalPayable)} detail="Current payable balance" icon={<WalletCards size={19} />} tone="blue" /><StatCard label={isClient ? "Due from you" : "Current due from clients"} value={formatMoney(totalReceivable)} detail="Current receivable balance" icon={<ClipboardList size={19} />} tone="amber" /><StatCard label={isClient ? "Prepaid wallet" : "Total client wallets"} value={formatMoney(totalWallet)} detail="Wallet balance after label charges" icon={<WalletCards size={19} />} tone="violet" /></div>
-    <section className="panel-card table-panel"><div className="panel-heading"><div><h3>Money entries</h3><p>{filtered.length} {filtered.length === 1 ? "entry" : "entries"} on {formatInputDate(selectedDate)}</p></div><span className="date-range-chip">Actual cash movement is tracked separately from balance changes</span></div>
-      <div className="table-wrap"><table className="data-table"><thead><tr><th>Client / panel</th><th>Entry</th><th>Reference</th><th>Cash flow</th><th>Payable change</th><th>Receivable change</th><th>Wallet change</th><th>Recorded</th>{onDelete ? <th>Action</th> : null}</tr></thead><tbody>{filtered.map((entry) => {
-        const client = clients.find((row) => row.id === entry.clientId);
-        return <tr key={entry.id}><td><div className="table-primary">{client?.name ?? "Unknown client"}</div><div className="table-secondary">{client?.panelName ?? ""}</div></td><td><div className="table-primary">{ledgerLabel(entry)}</div><div className="table-secondary">{entry.description}</div></td><td>{entry.reference || "—"}</td><td className={entry.cashDelta >= 0 ? "money-positive" : "money-negative"}>{entry.cashDelta === 0 ? "—" : `${entry.cashDelta > 0 ? "+" : "−"}${formatMoney(Math.abs(entry.cashDelta))}`}</td><td>{formatDelta(entry.payableDelta)}</td><td>{formatDelta(entry.receivableDelta)}</td><td className={(entry.walletDelta ?? 0) < 0 ? "money-negative" : (entry.walletDelta ?? 0) > 0 ? "money-positive" : ""}>{formatDelta(entry.walletDelta ?? 0)}</td><td>{formatDate(entry.createdAt)}</td>{onDelete ? <td><button className="button button-secondary button-small danger-button" type="button" onClick={() => onDelete(entry)}>Reverse</button></td> : null}</tr>;
+    <section className="panel-card table-panel"><div className="panel-heading"><div><h3>Money entries</h3><p>{filtered.length} recorded {filtered.length === 1 ? "entry" : "entries"} grouped into {displayRows.length} row{displayRows.length === 1 ? "" : "s"} on {formatInputDate(selectedDate)}</p></div><span className="date-range-chip">Bulk label charges are grouped by client; expand to review or reverse individual AWBs.</span></div>
+      <div className="table-wrap"><table className="data-table"><thead><tr><th>Client / panel</th><th>Entry</th><th>Reference</th><th>Cash flow</th><th>Payable change</th><th>Receivable change</th><th>Wallet change</th><th>Recorded</th>{onDelete ? <th>Action</th> : null}</tr></thead><tbody>{displayRows.map((row) => {
+        if (row.kind === "entry") return renderEntryRow(row.entry);
+        const expanded = expandedBulkGroups.has(row.key);
+        const totalAmount = row.entries.reduce((sum, entry) => sum + (Number(entry.amount) || 0), 0);
+        const cashDelta = row.entries.reduce((sum, entry) => sum + (Number(entry.cashDelta) || 0), 0);
+        const payableDelta = row.entries.reduce((sum, entry) => sum + (Number(entry.payableDelta) || 0), 0);
+        const receivableDelta = row.entries.reduce((sum, entry) => sum + (Number(entry.receivableDelta) || 0), 0);
+        const walletDelta = row.entries.reduce((sum, entry) => sum + (Number(entry.walletDelta) || 0), 0);
+        const latestRecorded = row.entries.reduce<LedgerEntry | null>((latest, entry) => !latest || (timestampDate(entry.createdAt)?.getTime() ?? 0) > (timestampDate(latest.createdAt)?.getTime() ?? 0) ? entry : latest, null);
+        const client = clients.find((item) => item.id === row.clientId);
+        const linkedShipments = row.entries.map((entry) => entry.shipmentId ? shipmentsById.get(entry.shipmentId) : undefined).filter((shipment): shipment is Shipment => Boolean(shipment));
+        const productTotals = new Map<string, number>();
+        for (const shipment of linkedShipments) {
+          for (const item of shipment.items) productTotals.set(item.productName || "Product", (productTotals.get(item.productName || "Product") ?? 0) + (Number(item.quantity) || 0));
+        }
+        const productSummary = Array.from(productTotals, ([name, quantity]) => `${name} × ${quantity}`).join(" · ");
+        const savedLabelCount = linkedShipments.filter((shipment) => Boolean(shipment.labelPath || shipment.labelUrl)).length;
+        return <Fragment key={row.key}>
+          <tr className="ledger-bulk-row">
+            <td><div className="table-primary">{client?.name ?? "Unknown client"}</div><div className="table-secondary">{client?.panelName ?? ""}</div></td>
+            <td><button className="ledger-bulk-toggle" type="button" aria-expanded={expanded} onClick={() => setExpandedBulkGroups((current) => { const next = new Set(current); if (next.has(row.key)) next.delete(row.key); else next.add(row.key); return next; })}>{expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}Bulk label entry · {row.entries.length} labels</button>{productSummary ? <div className="table-secondary">{productSummary}</div> : null}<div className="table-tertiary">{savedLabelCount}/{row.entries.length} label files saved · Total {formatMoney(totalAmount)}</div></td>
+            <td>{row.entries.length} AWBs</td>
+            <td className={cashDelta >= 0 ? "money-positive" : "money-negative"}>{cashDelta === 0 ? "—" : `${cashDelta > 0 ? "+" : "−"}${formatMoney(Math.abs(cashDelta))}`}</td>
+            <td>{formatDelta(payableDelta)}</td>
+            <td>{formatDelta(receivableDelta)}</td>
+            <td className={walletDelta < 0 ? "money-negative" : walletDelta > 0 ? "money-positive" : ""}>{formatDelta(walletDelta)}</td>
+            <td>{formatDateTime(latestRecorded?.createdAt)}</td>
+            {onDelete ? <td>—</td> : null}
+          </tr>
+          {expanded ? row.entries.map((entry) => renderEntryRow(entry, true)) : null}
+        </Fragment>;
       })}{filtered.length === 0 ? <tr><td colSpan={onDelete ? 9 : 8}><EmptyState title="No entries for this date" text="Record the Meesho settlement, client payout or deduction when it happens." action={canAdd ? onAdd : undefined} /></td></tr> : null}</tbody></table></div>
     </section>
     <p className="data-note">{isClient ? "Your account history is read-only. Contact the operations team if a balance needs review." : "Corrections create a separate ledger entry so the original payment history remains available."}</p>
@@ -357,5 +831,6 @@ function conditionLabel(condition: ReturnRecord["condition"]) { return ({ sellab
 function ledgerLabel(entry: LedgerEntry) { return ({ settlement: "Meesho settlement", product_cost: "Business expense", shipping: "Shipping cost", return_charge: "Return charge", claim_recovery: "Claim recovery", service_fee: "Service fee", client_payment: "Paid to client", client_receipt: "Client payment received", shipment_charge: "Product amount from label", wallet_credit: "Wallet credit", wallet_debit: "Wallet debit", adjustment: "Balance adjustment" })[entry.type]; }
 function formatDelta(value: number) { return value === 0 ? "—" : `${value > 0 ? "+" : "−"}${formatMoney(Math.abs(value))}`; }
 function formatDate(value: unknown) { const date = timestampDate(value); return date ? new Intl.DateTimeFormat("en-IN", { day: "2-digit", month: "short", year: "numeric" }).format(date) : "—"; }
+function formatDateTime(value: unknown) { const date = timestampDate(value); return date ? new Intl.DateTimeFormat("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }).format(date) : "—"; }
 function formatInputDate(value: string) { if (!value) return "selected date"; return new Intl.DateTimeFormat("en-IN", { day: "2-digit", month: "short", year: "numeric" }).format(new Date(`${value}T12:00:00`)); }
 function initials(value: string) { return value.split(/\s+/).slice(0, 2).map((part) => part[0]?.toUpperCase() ?? "").join("") || "CL"; }

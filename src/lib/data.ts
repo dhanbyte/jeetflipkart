@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -20,8 +21,8 @@ import {
 import { deleteObject, getBlob, ref } from "firebase/storage";
 import { requireFirebase } from "./firebase";
 import { supabase } from "./supabase";
-import { createClientSupabase, createLedgerEntrySupabase, createReturnRecordSupabase, createShipmentSupabase, deleteClientSupabase, deleteLedgerEntrySupabase, deleteShipmentSupabase, downloadSupabaseFile, loadClientHistorySupabase, loadDailyActivitySupabase, loadWorkspaceSupabase, removeSupabaseFile, saveProductPriceDefaultSupabase, updateClientDetailsSupabase, updateReturnRecordSupabase, updateShipmentDetailsSupabase, updateShipmentStatusSupabase, uploadSupabaseFile } from "./supabaseData";
-import type { Client, ClientBalance, EvidenceFile, LedgerEntry, ProductPriceDefault, ReturnRecord, Shipment, ShipmentItem, UserProfile, WorkspaceData } from "./types";
+import { createClientSupabase, createLedgerEntrySupabase, createReturnRecordSupabase, createShipmentSupabase, deleteClientSupabase, deleteLedgerEntrySupabase, deleteReturnRecordSupabase, deleteShipmentSupabase, downloadSupabaseFile, loadClientHistorySupabase, loadDailyActivitySupabase, loadStockInventorySupabase, loadWorkspaceSupabase, receiveStockSupabase, removeSupabaseFile, saveProductPriceDefaultSupabase, updateClientDetailsSupabase, updateReturnRecordSupabase, updateShipmentDetailsSupabase, updateShipmentStatusSupabase, uploadSupabaseFile } from "./supabaseData";
+import type { Client, ClientBalance, EvidenceFile, LedgerEntry, ProductPriceDefault, ReturnRecord, Shipment, ShipmentItem, StockReceipt, UserProfile, WorkspaceData } from "./types";
 
 const PAGE_LIMIT = 500;
 const PRODUCT_PRICE_CACHE_KEY = "parceldesk.product-price-defaults.v1";
@@ -63,11 +64,13 @@ export async function syncLegacyWorkspaceToSupabase(profile: UserProfile): Promi
 }
 
 export function clientPendingAmount(clientId: string, shipments: Shipment[], balances: ClientBalance[]) {
-  const postedReceivable = balances.find((balance) => balance.clientId === clientId)?.receivable ?? 0;
+  const balance = balances.find((entry) => entry.clientId === clientId);
+  const postedReceivable = Number(balance?.receivable) || 0;
+  const walletBalance = Number(balance?.walletBalance) || 0;
   const olderUnpostedShipments = shipments
     .filter((shipment) => shipment.clientId === clientId && !shipment.clientAmountPosted)
     .reduce((sum, shipment) => sum + shipmentAmount(shipment.items ?? []), 0);
-  return postedReceivable + olderUnpostedShipments;
+  return postedReceivable + olderUnpostedShipments - walletBalance;
 }
 
 async function readCollection<T extends DocumentData>(name: string, profile: UserProfile): Promise<T[]> {
@@ -207,6 +210,18 @@ export async function loadWorkspace(profile: UserProfile): Promise<WorkspaceData
     withFirestoreContext("productPriceDefaults", readProductPriceDefaults(profile)),
   ]);
   return { clients, balances, shipments, returns, ledgerEntries, productPriceDefaults };
+}
+
+export async function loadStockInventory(profile: UserProfile, dateValue: string) {
+  if (profile.role !== "admin") throw new Error("Only an administrator can view stock inventory.");
+  if (!supabase) throw new Error("Stock inventory requires the Supabase workspace.");
+  return loadStockInventorySupabase(dateValue);
+}
+
+export async function receiveStock(profile: UserProfile, input: StockReceipt, idempotencyKey = crypto.randomUUID()) {
+  if (profile.role !== "admin") throw new Error("Only an administrator can add stock.");
+  if (!supabase) throw new Error("Stock inventory requires the Supabase workspace.");
+  return receiveStockSupabase(input, idempotencyKey);
 }
 
 export async function loadClientHistory(clientId: string): Promise<{ shipments: Shipment[]; ledgerEntries: LedgerEntry[] }> {
@@ -512,6 +527,15 @@ export async function updateReturnRecord(id: string, patch: Partial<ReturnRecord
   await updateDoc(doc(db, "returns", id), { ...patch, updatedAt: serverTimestamp() });
 }
 
+export async function deleteReturnRecord(id: string) {
+  if (supabase) {
+    return deleteReturnRecordSupabase(id);
+  }
+
+  const { db } = requireFirebase();
+  await deleteDoc(doc(db, "returns", id));
+}
+
 export async function createLedgerEntry(
   profile: UserProfile,
   input: Omit<LedgerEntry, "id" | "createdAt" | "createdBy">,
@@ -643,6 +667,18 @@ export async function getProtectedFileUrl(returnId: string, file: EvidenceFile) 
   }
   const { storage } = requireFirebase();
   const blob = await getBlob(ref(storage, file.path));
+  return URL.createObjectURL(blob);
+}
+
+export async function getShipmentLabelUrl(shipment: Pick<Shipment, "labelPath" | "labelProvider" | "labelUrl">) {
+  if (shipment.labelProvider === "supabase" || (supabase && shipment.labelPath)) {
+    if (!shipment.labelPath) throw new Error("This shipment is missing its stored label path.");
+    return downloadSupabaseFile("labels", shipment.labelPath);
+  }
+  if (shipment.labelUrl) return shipment.labelUrl;
+  if (!shipment.labelPath) throw new Error("No saved label file is available for this shipment.");
+  const { storage } = requireFirebase();
+  const blob = await getBlob(ref(storage, shipment.labelPath));
   return URL.createObjectURL(blob);
 }
 
