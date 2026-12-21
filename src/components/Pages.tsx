@@ -345,11 +345,14 @@ export function OrdersPage({ shipments, clients, canManage, canUpload = canManag
           const invoiceAmount = Number(shipment.invoiceTotal);
           const amountToShow = productAmount || (Number.isFinite(invoiceAmount) ? invoiceAmount : 0);
           const customerName = /^[A-Z]{1,3}$/.test(shipment.customerName.trim()) ? "Name needs review" : shipment.customerName || "Customer not captured";
+          const productName = shipment.items[0]?.productName?.trim() || "Product name missing";
+          const clientName = client?.businessName?.trim() || client?.name?.trim() || shipment.clientName?.trim() || "Client name missing";
+          const panelName = client?.panelName?.trim() || client?.name?.trim() || "";
           const hasLabel = Boolean(shipment.labelPath || shipment.labelUrl);
           return <tr key={shipment.id}>
             <td><div className="table-primary">{customerName}</div><div className="table-secondary">{shipment.orderNumber}{shipment.subOrderNumber ? ` · ${shipment.subOrderNumber}` : ""}</div><div className="table-tertiary">{formatDateTime(shipment.createdAt)}</div><div className="table-tertiary truncate-address">{shipment.customerAddress}</div></td>
-            <td><div className="table-primary">{shipment.items[0]?.productName ?? "—"}</div><div className="table-secondary">{shipment.items[0]?.sku || "No SKU"}{shipment.items.length > 1 ? ` · +${shipment.items.length - 1} more` : ""} · Qty {shipment.items.reduce((sum, item) => sum + item.quantity, 0)}</div></td>
-            <td><div className="table-primary">{client?.businessName || client?.name || shipment.clientName || "Unknown client"}</div><div className="table-secondary">{client?.panelName || client?.name || ""}</div></td>
+            <td><div className="table-primary">{productName}</div><div className="table-secondary">{shipment.items[0]?.sku?.trim() || "No SKU"}{shipment.items.length > 1 ? ` · +${shipment.items.length - 1} more` : ""} · Qty {shipment.items.reduce((sum, item) => sum + item.quantity, 0)}</div></td>
+            <td><div className="table-primary">{clientName}</div><div className="table-secondary">{panelName}</div></td>
             <td><span className="mono-chip">{shipment.awb}</span>{shipment.courier ? <div className="table-secondary">{shipment.courier}</div> : null}</td>
             <td>{formatMoney(amountToShow)}</td>
             <td><div className="table-actions-stack"><button className="button button-secondary button-small" type="button" onClick={() => onDownloadLabel(shipment)} disabled={!hasLabel} title={hasLabel ? "Download this shipment label" : "No label file is saved for this shipment"}><Download size={13} />{hasLabel ? "Download label" : "Label unavailable"}</button>{canManage ? <button className="button button-secondary button-small" type="button" onClick={() => onEdit(shipment)}><Pencil size={13} />Edit</button> : null}{onDelete ? <button className="button button-secondary button-small danger-button" type="button" onClick={() => onDelete(shipment)} title={`Delete order ${shipment.orderNumber}; its linked wallet charge will be reversed`} aria-label={`Delete order ${shipment.orderNumber}`}><Trash2 size={14} />Delete</button> : null}</div></td>
