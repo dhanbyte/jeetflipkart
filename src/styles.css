@@ -176,10 +176,14 @@ a { color: inherit; }
 .button-primary:hover:not(:disabled) { background: #126c5a; border-color: #126c5a; box-shadow: 0 5px 12px rgba(24,131,109,.16); }
 .button-secondary { color: #5e6d80; background: #fff; border-color: #e3e8ef; }
 .button-secondary:hover:not(:disabled) { color: #365569; background: #f8fafc; border-color: #d8e1e9; }
+.button.danger-button { color: #b42332; background: #fff1f2; border-color: #f1c4ca; }
+.button.danger-button:hover:not(:disabled) { color: #fff; background: #b42332; border-color: #b42332; box-shadow: 0 3px 8px rgba(180,35,50,.16); }
 .button-ghost { min-height: 25px; color: #557d72; background: #f1f8f6; border-color: #e4f0ec; }
 .button-ghost:hover { color: #126d5a; background: #e6f4ef; }
 .button-small { min-height: 27px; padding: 0 8px; border-radius: 7px; font-size: 9px; }
 .button-full { width: 100%; min-height: 41px; }
+.table-actions-stack { min-width: 130px; display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
+.table-actions-stack .button { justify-content: flex-start; min-height: 32px; padding: 0 10px; }
 
 .client-grid { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 14px; }
 .client-card { min-width: 0; padding: 17px; background: #fff; border: 1px solid #e8edf3; border-radius: 13px; box-shadow: 0 2px 8px rgba(35,52,76,.018); transition: border-color .16s ease, box-shadow .16s ease; }
