@@ -259,6 +259,13 @@ a { color: inherit; }
 .modal-card { width: min(100%, 560px); max-height: min(92vh, 920px); overflow: hidden; display: flex; flex-direction: column; background: #fff; border: 1px solid rgba(255,255,255,.65); border-radius: 16px; box-shadow: 0 22px 70px rgba(22,36,54,.22); }
 .modal-wide { width: min(100%, 960px); }
 .name-recovery-modal { width: min(100%, 1120px); }
+.bulk-label-pdf-modal { width: min(100%, 720px); }
+.bulk-label-pdf-body { display: flex; flex-direction: column; gap: 10px; }
+.bulk-label-tracking-input { min-height: 190px; resize: vertical; font: 11px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.bulk-label-count { display: flex; align-items: center; gap: 6px; margin: 0; color: #78879a; font-size: 10px; }
+.bulk-label-issues { color: #68778a; font-size: 10px; }
+.bulk-label-issues summary { cursor: pointer; }
+.bulk-label-issues ul { max-height: 120px; overflow: auto; margin: 7px 0; padding-left: 20px; }
 .name-recovery-body { display: flex; flex-direction: column; gap: 12px; padding-bottom: 14px; }
 .name-recovery-intro { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .name-recovery-intro p { flex: 1 1 280px; margin: 0; color: #68778a; font-size: 11px; line-height: 1.5; }

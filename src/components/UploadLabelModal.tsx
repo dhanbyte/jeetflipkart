@@ -130,29 +130,53 @@ export function UploadLabelModal({ clients, profile, demoMode = false, existingA
     try {
       const { readLabel } = await import("../lib/ocr");
       const additions: LabelReview[] = [];
-      for (const [fileIndex, sourceFile] of nextFiles.entries()) {
-        const remaining = MAX_LABELS_PER_BATCH - labels.length - additions.length;
+      const fileResults: Array<{ pages?: Awaited<ReturnType<typeof readLabel>>; error?: string } | undefined> = new Array(nextFiles.length);
+      const fileProgress = new Array(nextFiles.length).fill(0) as number[];
+      const fileErrors: string[] = [];
+      const remaining = Math.max(0, MAX_LABELS_PER_BATCH - labels.length);
+      await forEachWithConcurrency(nextFiles, 3, async (sourceFile, fileIndex) => {
         if (remaining <= 0) {
-          setError(`A batch can contain at most ${MAX_LABELS_PER_BATCH} labels. Confirm these labels before adding more.`);
-          break;
+          fileResults[fileIndex] = { error: `A batch can contain at most ${MAX_LABELS_PER_BATCH} labels. Confirm these labels before adding more.` };
+          return;
         }
         try {
-          const pages = await readLabel(sourceFile, (value) => setProgress(Math.round(((fileIndex + value / 100) / nextFiles.length) * 100)), remaining);
-          additions.push(...pages.map(({ draft, file }) => {
-            const priceDefault = findProductPriceDefault(productPriceDefaults, draft.sku, draft.productName);
-            return {
-              draft: { ...emptyDraft, ...draft },
-              items: [{ productName: draft.productName, sku: draft.sku, quantity: Number(draft.quantity) || 1, unitCost: priceDefault?.unitCost ?? 0 }],
-              priceDraft: priceDefault?.unitCost ? String(priceDefault.unitCost) : "",
-              shipmentId: demoMode ? `DEMO-${crypto.randomUUID()}` : newShipmentId(),
-              sourceFile: file,
-              saved: false,
-            };
-          }));
+          const pages = await readLabel(sourceFile, (value) => {
+            fileProgress[fileIndex] = value;
+            setProgress(Math.round(fileProgress.reduce((sum, progressValue) => sum + progressValue, 0) / nextFiles.length));
+          }, remaining);
+          fileResults[fileIndex] = { pages };
         } catch (issue) {
-          setError((current) => [current, `${sourceFile.name}: ${issue instanceof Error ? issue.message : "Could not read this file."}`].filter(Boolean).join(" "));
+          fileResults[fileIndex] = { error: `${sourceFile.name}: ${issue instanceof Error ? issue.message : "Could not read this file."}` };
+        }
+      });
+
+      let labelsRemaining = remaining;
+      for (const [fileIndex, result] of fileResults.entries()) {
+        if (!result) continue;
+        if (result.error) {
+          fileErrors.push(result.error);
+          continue;
+        }
+        const pages = result.pages ?? [];
+        const acceptedPages = pages.slice(0, labelsRemaining);
+        additions.push(...acceptedPages.map(({ draft, file }) => {
+          const priceDefault = findProductPriceDefault(productPriceDefaults, draft.sku, draft.productName);
+          return {
+            draft: { ...emptyDraft, ...draft },
+            items: [{ productName: draft.productName, sku: draft.sku, quantity: Number(draft.quantity) || 1, unitCost: priceDefault?.unitCost ?? 0 }],
+            priceDraft: priceDefault?.unitCost ? String(priceDefault.unitCost) : "",
+            shipmentId: demoMode ? `DEMO-${crypto.randomUUID()}` : newShipmentId(),
+            sourceFile: file,
+            saved: false,
+          };
+        }));
+        labelsRemaining -= acceptedPages.length;
+        if (acceptedPages.length < pages.length) {
+          fileErrors.push(`${nextFiles[fileIndex].name}: only ${acceptedPages.length} label page(s) fit in the remaining batch space.`);
         }
       }
+
+      if (fileErrors.length) setError(fileErrors.join(" "));
       if (!additions.length && labels.length === 0) setError((current) => current || "No label pages were read. Choose a clearer PDF, JPG or PNG file.");
       setLabels((current) => [...current, ...additions]);
     } catch (issue) {
@@ -239,12 +263,12 @@ export function UploadLabelModal({ clients, profile, demoMode = false, existingA
             invoiceTotal: Number(label.draft.invoiceTotal) || 0,
             status: "ready" as const,
           };
-          await Promise.all(shipmentDetails.items.filter((item) => item.unitCost > 0 && item.productName).map(rememberPrice));
+          const priceWrites = Promise.all(shipmentDetails.items.filter((item) => item.unitCost > 0 && item.productName).map(rememberPrice));
           if (demoMode) {
             const demoShipment: Shipment = { ...shipmentDetails, id: label.shipmentId, createdBy: profile.uid, createdAt: new Date(), updatedAt: new Date() };
-            await onSaved(demoShipment);
+            await Promise.all([onSaved(demoShipment), priceWrites]);
           } else {
-            await createShipment(profile, shipmentDetails, label.sourceFile, label.shipmentId);
+            await Promise.all([createShipment(profile, shipmentDetails, label.sourceFile, label.shipmentId), priceWrites]);
           }
           savedThisRun += 1;
           setLabels((current) => current.map((entry, labelIndex) => labelIndex === index ? { ...entry, saved: true } : entry));

@@ -5,6 +5,7 @@ import { demoWorkspaceData } from "../lib/demoData";
 import type { Client, LedgerEntry, ProductPriceDefault, ReturnRecord, Shipment, StockMovement, StockProduct, UserProfile, WorkspaceData, EvidenceFile } from "../lib/types";
 import { AddClientModal, ClientLoginModal, EditClientModal, EditShipmentModal, LedgerModal, MediaViewer, ReturnModal, StockEntryModal } from "./OperationModals";
 import { UploadLabelModal } from "./UploadLabelModal";
+import { BulkLabelPdfModal } from "./BulkLabelPdfModal";
 import { ClientsPage, DashboardPage, LedgerPage, OrdersPage, ReturnsPage, StockPage, todayInputValue } from "./Pages";
 import { ShipmentNameRecoveryModal } from "./ShipmentNameRecoveryModal";
 
@@ -41,6 +42,7 @@ export function Workspace({ user, profile, onLogout, demoMode = false }: { user:
   const [notice, setNotice] = useState("");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
+  const [bulkLabelPdfOpen, setBulkLabelPdfOpen] = useState(false);
   const [nameRecoveryOpen, setNameRecoveryOpen] = useState(false);
   const [stockOpen, setStockOpen] = useState(false);
   const [stockProduct, setStockProduct] = useState<StockProduct | undefined>();
@@ -261,8 +263,8 @@ export function Workspace({ user, profile, onLogout, demoMode = false }: { user:
       });
       return;
     }
-    await refresh(true);
-    await refreshDaily(selectedDate);
+    void refresh(true);
+    void refreshDaily(selectedDate);
   }
 
   async function handleOperationsSaved() {
@@ -312,7 +314,7 @@ export function Workspace({ user, profile, onLogout, demoMode = false }: { user:
   function pageContent() {
     if (loading) return <div className="loading-panel"><span className="loader-mark" /><span>Loading your latest records…</span></div>;
     if (page === "dashboard") return <DashboardPage clients={data.clients} balances={data.balances} shipments={data.shipments} returns={data.returns} ledgerEntries={data.ledgerEntries} dailyActivity={demoMode ? undefined : dailyActivity} dailyLoading={dailyLoading} selectedDate={selectedDate} onDateChange={setSelectedDate} onGoOrders={() => navigate("orders")} profileRole={profile.role} />;
-    if (page === "orders") return <OrdersPage shipments={data.shipments} clients={data.clients} canManage={canManage} canUpload={canUpload} search={search} onSearch={setSearch} onUpload={() => setUploadOpen(true)} onRecoverNames={canAdmin ? () => setNameRecoveryOpen(true) : undefined} onEdit={setEditingShipment} onDelete={canManage || canDeleteOwnOrders ? handleDeleteShipment : undefined} onDownloadLabel={(shipment) => void handleDownloadLabel(shipment)} />;
+    if (page === "orders") return <OrdersPage shipments={data.shipments} clients={data.clients} canManage={canManage} canUpload={canUpload} search={search} onSearch={setSearch} onUpload={() => setUploadOpen(true)} onBulkLabelPdf={() => setBulkLabelPdfOpen(true)} onRecoverNames={canAdmin ? () => setNameRecoveryOpen(true) : undefined} onEdit={setEditingShipment} onDelete={canManage || canDeleteOwnOrders ? handleDeleteShipment : undefined} onDownloadLabel={(shipment) => void handleDownloadLabel(shipment)} />;
     if (page === "stock" && canAdmin) return <StockPage products={stockProducts} movements={stockMovements} loading={stockLoading} selectedDate={selectedDate} onDateChange={setSelectedDate} onAddStock={(product) => { setStockProduct(product); setStockOpen(true); }} onRestock={(product) => { setStockProduct(product); setStockOpen(true); }} />;
     if (page === "returns") return <ReturnsPage returns={data.returns} clients={data.clients} canManage={canManage} profileRole={profile.role} onAdd={() => setReturnOpen(true)} onView={(record, fileIndex) => setSelectedEvidence({ returnId: record.id, file: record.evidence[fileIndex] })} onShare={(record) => void handleShare(record)} onClaimUpdate={(id, status) => void handleClaimUpdate(id, status)} onDelete={(record) => void handleDeleteReturn(record)} />;
     if (page === "clients") return <ClientsPage clients={data.clients} balances={data.balances} shipments={data.shipments} ledgerEntries={data.ledgerEntries} canAdd={canAdmin} canRecordPayment={canAdmin} canManageWallet={canAdmin} onAdd={() => setClientOpen(true)} onRecordPayment={openClientPayment} onWalletEntry={openWalletEntry} onEditClient={setEditingClient} onManageLogin={setLoginClient} onDeleteClient={canAdmin ? handleDeleteClient : undefined} />;
@@ -344,6 +346,7 @@ export function Workspace({ user, profile, onLogout, demoMode = false }: { user:
       <footer className="app-footer"><span><ShieldCheck size={14} /> {demoMode ? "Fictional sample data" : "Private client workspace"}</span><button type="button" onClick={() => { void refresh(true); if (canAdmin && page === "stock") void refreshStock(); }} disabled={refreshing}>{refreshing ? <><RefreshCw className="spin" size={14} /> Updating</> : <><RefreshCw size={14} /> Refresh records</>}</button></footer>
     </main>
     {uploadOpen ? <UploadLabelModal clients={data.clients} profile={profile} demoMode={demoMode} existingAwbs={data.shipments.map((shipment) => shipment.awb)} productPriceDefaults={data.productPriceDefaults} onProductPriceDefaultSaved={handleProductPriceDefaultSaved} onClose={() => setUploadOpen(false)} onSaved={handleShipmentSaved} /> : null}
+    {bulkLabelPdfOpen ? <BulkLabelPdfModal shipments={data.shipments} onClose={() => setBulkLabelPdfOpen(false)} /> : null}
     {nameRecoveryOpen && canAdmin ? <ShipmentNameRecoveryModal shipments={data.shipments} onClose={() => setNameRecoveryOpen(false)} onSaved={handleOperationsSaved} /> : null}
     {returnOpen ? <ReturnModal clients={data.clients} shipments={data.shipments} returns={data.returns} profile={profile} onClose={() => setReturnOpen(false)} onSaved={handleOperationsSaved} /> : null}
     {clientOpen ? <AddClientModal profile={profile} onClose={() => setClientOpen(false)} onSaved={() => refresh(true)} /> : null}

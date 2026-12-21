@@ -386,7 +386,7 @@ export function DashboardPage({ clients, balances, shipments, returns, ledgerEnt
   </div>;
 }
 
-export function OrdersPage({ shipments, clients, canManage, canUpload = canManage, search, onSearch, onUpload, onRecoverNames, onEdit, onDelete, onDownloadLabel }: {
+export function OrdersPage({ shipments, clients, canManage, canUpload = canManage, search, onSearch, onUpload, onRecoverNames, onBulkLabelPdf, onEdit, onDelete, onDownloadLabel }: {
   shipments: Shipment[];
   clients: Client[];
   canManage: boolean;
@@ -395,6 +395,7 @@ export function OrdersPage({ shipments, clients, canManage, canUpload = canManag
   onSearch: (value: string) => void;
   onUpload: () => void;
   onRecoverNames?: () => void;
+  onBulkLabelPdf?: () => void;
   onEdit: (shipment: Shipment) => void;
   onDelete?: (shipment: Shipment) => void;
   onDownloadLabel: (shipment: Shipment) => void;
@@ -409,7 +410,7 @@ export function OrdersPage({ shipments, clients, canManage, canUpload = canManag
   }, [shipments, clients, search]);
 
   return <div className="page-stack">
-    <div className="page-toolbar"><div className="search-box"><Search size={17} /><input aria-label="Search orders" placeholder="Search order, AWB, SKU or customer" value={search} onChange={(event) => onSearch(event.target.value)} /></div>{canUpload || onRecoverNames ? <div className="page-toolbar-actions">{onRecoverNames ? <button className="button button-secondary" type="button" onClick={onRecoverNames}><ScanSearch size={15} />Recover names from labels</button> : null}{canUpload ? <button className="button button-primary" type="button" onClick={onUpload}><Plus size={17} />Upload label</button> : null}</div> : null}</div>
+    <div className="page-toolbar"><div className="search-box"><Search size={17} /><input aria-label="Search orders" placeholder="Search order, AWB, SKU or customer" value={search} onChange={(event) => onSearch(event.target.value)} /></div>{canUpload || onRecoverNames || onBulkLabelPdf ? <div className="page-toolbar-actions">{onBulkLabelPdf ? <button className="button button-secondary" type="button" onClick={onBulkLabelPdf}><Download size={15} />Bulk label PDF</button> : null}{onRecoverNames ? <button className="button button-secondary" type="button" onClick={onRecoverNames}><ScanSearch size={15} />Recover names from labels</button> : null}{canUpload ? <button className="button button-primary" type="button" onClick={onUpload}><Plus size={17} />Upload label</button> : null}</div> : null}</div>
     <section className="panel-card table-panel"><div className="panel-heading"><div><h3>Shipment ledger</h3><p>{filtered.length} shipment{filtered.length === 1 ? "" : "s"} · order details and tracking IDs</p></div><span className="date-range-chip">Latest activity</span></div>
       <div className="table-wrap"><table className="data-table"><thead><tr><th>Order / customer</th><th>Product</th><th>Client / panel</th><th>AWB</th><th>Product amount</th><th>Action</th></tr></thead><tbody>
         {filtered.map((shipment) => {
