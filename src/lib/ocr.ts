@@ -17,34 +17,83 @@ type PdfDocument = Awaited<ReturnType<typeof pdfjsLib.getDocument>["promise"]>;
 type PdfPage = Awaited<ReturnType<PdfDocument["getPage"]>>;
 type OcrWorker = Awaited<ReturnType<typeof createWorker>>;
 
-let sharedOcrWorker: Promise<OcrWorker> | null = null;
-let workerProgressHandler: ((progress: number) => void) | undefined;
-let workerReleaseTimer: number | undefined;
+const OCR_WORKER_POOL_SIZE = 3;
 
-function getSharedOcrWorker(onProgress: (progress: number) => void) {
-  workerProgressHandler = onProgress;
-  if (workerReleaseTimer !== undefined) window.clearTimeout(workerReleaseTimer);
-  if (!sharedOcrWorker) {
-    sharedOcrWorker = createWorker("eng", 1, {
-      logger: (message) => {
-        if (message.status === "recognizing text") workerProgressHandler?.(message.progress);
-      },
-    }).catch((issue: unknown) => {
-      sharedOcrWorker = null;
-      throw issue;
-    });
-  }
-  return sharedOcrWorker;
+interface OcrWorkerSlot {
+  worker: Promise<OcrWorker>;
+  busy: boolean;
+  onProgress?: (progress: number) => void;
+  releaseTimer?: number;
 }
 
-function releaseSharedOcrWorkerLater() {
-  if (workerReleaseTimer !== undefined) window.clearTimeout(workerReleaseTimer);
-  workerReleaseTimer = window.setTimeout(() => {
-    const worker = sharedOcrWorker;
-    sharedOcrWorker = null;
-    workerProgressHandler = undefined;
-    workerReleaseTimer = undefined;
-    if (worker) void worker.then((activeWorker) => activeWorker.terminate());
+const sharedOcrWorkers: OcrWorkerSlot[] = [];
+const ocrWorkerWaiters: Array<() => void> = [];
+
+function wakeNextOcrWorkerWaiter() {
+  ocrWorkerWaiters.shift()?.();
+}
+
+function createOcrWorkerSlot(): OcrWorkerSlot {
+  let slot: OcrWorkerSlot;
+  const worker = createWorker("eng", 1, {
+    logger: (message) => {
+      if (message.status === "recognizing text") slot.onProgress?.(message.progress);
+    },
+  }).catch((issue: unknown) => {
+    const index = sharedOcrWorkers.indexOf(slot);
+    if (index >= 0) sharedOcrWorkers.splice(index, 1);
+    wakeNextOcrWorkerWaiter();
+    throw issue;
+  });
+  slot = { worker, busy: true };
+  sharedOcrWorkers.push(slot);
+  return slot;
+}
+
+async function acquireOcrWorker(onProgress: (progress: number) => void): Promise<OcrWorkerSlot> {
+  const available = sharedOcrWorkers.find((slot) => !slot.busy);
+  if (available) {
+    available.busy = true;
+    available.onProgress = onProgress;
+    if (available.releaseTimer !== undefined) window.clearTimeout(available.releaseTimer);
+    available.releaseTimer = undefined;
+    try {
+      await available.worker;
+      return available;
+    } catch (issue) {
+      throw issue;
+    }
+  }
+
+  if (sharedOcrWorkers.length < OCR_WORKER_POOL_SIZE) {
+    const slot = createOcrWorkerSlot();
+    slot.onProgress = onProgress;
+    try {
+      await slot.worker;
+      return slot;
+    } catch (issue) {
+      throw issue;
+    }
+  }
+
+  await new Promise<void>((resolve) => ocrWorkerWaiters.push(resolve));
+  return acquireOcrWorker(onProgress);
+}
+
+function releaseOcrWorker(slot: OcrWorkerSlot) {
+  slot.busy = false;
+  slot.onProgress = undefined;
+  const nextWaiter = ocrWorkerWaiters.shift();
+  if (nextWaiter) {
+    nextWaiter();
+    return;
+  }
+
+  slot.releaseTimer = window.setTimeout(() => {
+    if (slot.busy) return;
+    const index = sharedOcrWorkers.indexOf(slot);
+    if (index >= 0) sharedOcrWorkers.splice(index, 1);
+    void slot.worker.then((worker) => worker.terminate());
   }, 60_000);
 }
 
@@ -85,7 +134,6 @@ function canvasForImage(file: File): Promise<HTMLCanvasElement> {
 
 async function recognizeCanvas(canvas: HTMLCanvasElement, worker: Awaited<ReturnType<typeof createWorker>>) {
   const result = await worker.recognize(canvas);
-  releaseSharedOcrWorkerLater();
   return result.data.text;
 }
 
@@ -140,11 +188,16 @@ export async function readLabel(file: File, onProgress?: (progress: number) => v
 
   let activeOcrPage = 1;
   let pageCount = 1;
-  let worker: OcrWorker | undefined;
+  let workerSlot: OcrWorkerSlot | undefined;
   const getWorker = async () => {
-    worker = await getSharedOcrWorker((value) => onProgress?.(Math.round(((activeOcrPage - 1 + value) / pageCount) * 100)));
-    releaseSharedOcrWorkerLater();
-    return worker;
+    if (!workerSlot) {
+      workerSlot = await acquireOcrWorker((value) => onProgress?.(Math.round(((activeOcrPage - 1 + value) / pageCount) * 100)));
+    }
+    return workerSlot.worker;
+  };
+  const releaseWorker = () => {
+    if (workerSlot) releaseOcrWorker(workerSlot);
+    workerSlot = undefined;
   };
 
   if (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) {
@@ -196,15 +249,23 @@ export async function readLabel(file: File, onProgress?: (progress: number) => v
       }
       return drafts;
     } finally {
+      releaseWorker();
       await loadingTask.destroy();
     }
   }
 
-  const ocrWorker = await getWorker();
-  const canvas = await canvasForImage(file);
-  const rawText = await recognizeCanvas(canvas, ocrWorker);
-  onProgress?.(100);
-  canvas.width = 0;
-  canvas.height = 0;
-  return [{ draft: parseLabelText(rawText), file }];
+  try {
+    const ocrWorker = await getWorker();
+    const canvas = await canvasForImage(file);
+    try {
+      const rawText = await recognizeCanvas(canvas, ocrWorker);
+      onProgress?.(100);
+      return [{ draft: parseLabelText(rawText), file }];
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  } finally {
+    releaseWorker();
+  }
 }

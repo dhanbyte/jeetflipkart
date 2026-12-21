@@ -150,6 +150,7 @@ a { color: inherit; }
 
 .page-toolbar { display: flex; align-items: flex-end; gap: 12px; margin-bottom: 1px; }
 .page-toolbar > .button { margin-left: auto; }
+.page-toolbar-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 .stock-toolbar-actions { display: flex; align-items: flex-end; gap: 10px; margin-left: auto; }
 .stock-toolbar-actions .date-field .input { min-width: 150px; height: 36px; }
 .toolbar-description { display: flex; flex-direction: column; gap: 5px; color: #57667a; font-size: 11px; }
@@ -257,6 +258,28 @@ a { color: inherit; }
 @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
 .modal-card { width: min(100%, 560px); max-height: min(92vh, 920px); overflow: hidden; display: flex; flex-direction: column; background: #fff; border: 1px solid rgba(255,255,255,.65); border-radius: 16px; box-shadow: 0 22px 70px rgba(22,36,54,.22); }
 .modal-wide { width: min(100%, 960px); }
+.name-recovery-modal { width: min(100%, 1120px); }
+.name-recovery-body { display: flex; flex-direction: column; gap: 12px; padding-bottom: 14px; }
+.name-recovery-intro { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.name-recovery-intro p { flex: 1 1 280px; margin: 0; color: #68778a; font-size: 11px; line-height: 1.5; }
+.name-recovery-progress { margin: 0; color: #78879a; font-size: 10px; }
+.name-recovery-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: #65748a; font-size: 10px; }
+.name-recovery-list { max-height: 58vh; display: grid; gap: 9px; overflow: auto; padding-right: 3px; }
+.name-recovery-row { display: grid; grid-template-columns: minmax(140px,.7fr) minmax(200px,1fr) minmax(200px,1fr); gap: 11px; padding: 11px; border: 1px solid #e8edf3; border-radius: 10px; background: #fff; }
+.name-recovery-order { min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.name-recovery-order strong { overflow-wrap: anywhere; color: #344257; font: 700 10px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.name-recovery-order span, .name-recovery-order small { color: #7d899a; font-size: 9px; overflow-wrap: anywhere; }
+.name-recovery-field { min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.name-recovery-field > label:first-child { color: #48576a; font-size: 10px; font-weight: 700; }
+.name-recovery-field > small { color: #8b97a7; font-size: 9px; overflow-wrap: anywhere; }
+.name-recovery-field .input { min-height: 33px; }
+.name-recovery-check { display: flex; align-items: center; gap: 6px; color: #68778a; font-size: 9px; }
+.name-recovery-check input { accent-color: #18836d; }
+.name-recovery-status { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 5px; color: #8491a2; font-size: 9px; }
+.name-recovery-status .money-positive { display: inline-flex; align-items: center; gap: 4px; }
+.name-recovery-status details { color: #69788c; }
+.name-recovery-status summary { cursor: pointer; }
+.name-recovery-status pre { max-height: 110px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px; border-radius: 7px; background: #f7f9fb; }
 .upload-modal.modal-wide { width: min(100%, 1240px); }
 .modal-card > form { display: flex; min-height: 0; flex: 1; flex-direction: column; overflow: hidden; }
 .modal-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 19px 21px; border-bottom: 1px solid #edf0f4; }
@@ -508,6 +531,7 @@ a { color: inherit; }
   .page-toolbar > .search-box { max-width: none; flex-basis: 100%; }
   .page-toolbar .filter-select { margin-left: 0; }
   .page-toolbar .filter-select .input { min-width: 112px; }
+  .page-toolbar-actions { width: 100%; justify-content: flex-end; flex-wrap: wrap; }
   .stock-toolbar-actions { width: 100%; margin-left: 0; }
   .stock-toolbar-actions .date-field { flex: 1; }
   .stock-toolbar-actions .date-field .input { min-width: 0; }
@@ -528,6 +552,9 @@ a { color: inherit; }
   .modal-card { max-height: 94vh; border-radius: 15px 15px 9px 9px; }
   .modal-header { padding: 14px; }
   .modal-body { padding: 13px 14px 3px; }
+  .name-recovery-modal { width: 100%; }
+  .name-recovery-row { grid-template-columns: 1fr; }
+  .name-recovery-toolbar { align-items: flex-start; flex-direction: column; }
   .modal-form > .modal-footer { margin: 2px -14px 0; padding: 11px 14px; }
   .modal-footer { padding: 10px 14px; }
   .upload-body { grid-template-columns: 1fr; gap: 14px; }

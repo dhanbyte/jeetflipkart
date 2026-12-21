@@ -78,7 +78,7 @@ function normalizeTextForParsing(rawText: string) {
 }
 
 function isMetadataLine(line: string) {
-  return /(?:awb|tracking|waybill|order|invoice|qty|quantity|pieces|total|amount|price|cost|charges|description|courier|logistics|phone|mobile|address|pincode|city|state|ship\s*to|customer|consignee|name not detected|not detected)/i.test(line);
+  return /(?:awb|tracking|waybill|order|invoice|qty|quantity|pieces|total|amount|price|cost|charges|description|courier|logistics|phone|mobile|address|pincode|city|state|ship\s*to|customer|consignee|seller|supplier|vendor|merchant|not for resale|name not detected|not detected)/i.test(line);
 }
 
 function cleanNameField(value: string) {
@@ -91,25 +91,49 @@ function cleanNameField(value: string) {
 
 function isLikelyCustomerName(value: string) {
   const name = cleanNameField(value);
+  const letterCount = (name.match(/\p{L}/gu) ?? []).length;
+  const digitCount = (name.match(/\d/g) ?? []).length;
   return name.length >= 3 &&
     name.length <= 60 &&
     name.split(/\s+/).length <= 6 &&
-    !/\d/.test(name) &&
-    !/[^\p{L}\s.'’-]/u.test(name) &&
+    letterCount >= 3 &&
+    digitCount < letterCount &&
+    !/[^\p{L}\d\s.'&’-]/u.test(name) &&
     !/^[A-Z]{1,3}$/.test(name);
 }
 
+function isLikelyProductName(value: string) {
+  const name = normalizeLine(value);
+  const letterCount = (name.match(/\p{L}/gu) ?? []).length;
+  const digitCount = (name.match(/\d/g) ?? []).length;
+  return letterCount >= 3 && letterCount > digitCount;
+}
+
+export function isDisplayableCustomerName(value: string) {
+  const name = cleanNameField(value);
+  return isLikelyCustomerName(name) && !isMetadataLine(name);
+}
+
+export function isDisplayableProductName(value: string) {
+  const name = normalizeLine(value);
+  return isLikelyProductName(name) &&
+    !isMetadataLine(name) &&
+    !(/^[A-Z0-9_-]+$/.test(name) && /\d/.test(name)) &&
+    !/\b(?:meesho|valmo|shadowfax|delhivery|xpressbees|bluedart|ekart|shipping label|tax invoice|pickup|delivery|barcode|gstin|hsn|sku)\b/i.test(name);
+}
+
 function extractCustomerCandidate(lines: string[]) {
+  const hasRecipientMarker = lines.some((line) => /\b(?:customer|consignee|ship\s*to|delivery\s*to|recipient|buyer)\b/i.test(line));
   const candidates = lines
     .map((line) => normalizeLine(line))
     .map((line) => cleanNameField(line))
-    .filter((line) => line && isLikelyCustomerName(line) && !isMetadataLine(line) && !/^[₹$€£]/.test(line))
+    .filter((line) => line && isDisplayableCustomerName(line) && !/^[₹$€£]/.test(line) && (hasRecipientMarker || !/\d/.test(line)));
 
-  const directName = candidates.find((line) => /^(?:mr|mrs|ms|miss|dr)\b/i.test(line) || /^[\p{Lu}][\p{L}.'’-]*(?:\s+[\p{Lu}][\p{L}.'’-]*){0,5}$/u.test(line));
+  const directName = candidates.find((line) => /^(?:mr|mrs|ms|miss|dr)\b/i.test(line) || /^[\p{Lu}][\p{L}\d.'&’-]*(?:\s+[\p{Lu}][\p{L}\d.'&’-]*){0,5}$/u.test(line));
   if (directName) return directName;
 
   const prose = candidates.find((line) => line.split(/\s+/).length >= 2 && line.split(/\s+/).length <= 6);
-  return prose ?? "";
+  return prose ?? candidates[0] ?? "";
 }
 
 function extractProductCandidate(lines: string[], excludedValues: string[] = []) {
@@ -117,8 +141,7 @@ function extractProductCandidate(lines: string[], excludedValues: string[] = [])
   const candidates = lines
     .map((line) => normalizeLine(line))
     .map((line) => line.replace(/^(?:product|item|description)\s*(?:name|description)?\s*[:#-]\s*/i, "").trim())
-    .filter((line) => line && !excluded.has(line.toLocaleLowerCase()) && !isMetadataLine(line) && !/\b(?:meesho|valmo|shadowfax|delhivery|xpressbees|bluedart|ekart|shipping label|tax invoice|seller|pickup|delivery|barcode|gstin|hsn|sku)\b/i.test(line) && line.length > 3 && !/^\d+$/.test(line) && !/^[₹$€£]/.test(line))
-    .filter((line) => /[A-Za-z]/.test(line));
+    .filter((line) => line && !excluded.has(line.toLocaleLowerCase()) && line.length > 3 && !/^[₹$€£]/.test(line) && isDisplayableProductName(line));
 
   const skuLine = candidates.find((line) => /[|_]/.test(line) && /[A-Za-z]/.test(line));
   if (skuLine) {
@@ -160,7 +183,7 @@ function parseCustomerLines(lines: string[]) {
   ];
   const markerIndex = lines.findIndex((line) => markers.some((pattern) => pattern.test(line)));
   if (markerIndex < 0) {
-    const fallbackName = extractCustomerCandidate(lines) || lines.find((line) => isLikelyCustomerName(line) && !/order|awb|tracking|phone|address|pincode|city|state/i.test(line));
+    const fallbackName = extractCustomerCandidate(lines);
     return { customerName: fallbackName ?? "", customerAddress: lines.slice(0, 3).join(", ") };
   }
 
@@ -168,14 +191,14 @@ function parseCustomerLines(lines: string[]) {
     .map((line) => normalizeLine(line))
     .filter((line) => line && !/^(check the payable amount|prepaid:|cod:|contact no|phone|mobile|pincode|shipping label)$/i.test(line));
 
-  const customerName = block.find((line) => isLikelyCustomerName(line) && !/\b(?:address|city|state|pincode|phone|mobile|pin|phone no)\b/i.test(line)) ?? "";
+  const customerName = block.find((line) => isDisplayableCustomerName(line) && !/\b(?:address|city|state|pincode|phone|mobile|pin|phone no)\b/i.test(line)) ?? "";
   const customerAddress = block
     .filter((line) => line !== customerName && !isLikelyCustomerName(line) && !/^[A-Z]{1,3}$/.test(line))
     .filter((line) => !/^(?:mr|ms|mrs|name|customer)$/i.test(line))
     .join(", ");
   if (customerName || customerAddress) {
-    const inlineName = lineText.match(/(?:customer|consignee|ship\s*to|delivery\s*to)\s*[:\-]?\s*([A-Z][A-Za-z.\s'-]{2,60})/i)?.[1]?.trim() ?? "";
-    const resolvedName = cleanNameField(customerName || (isLikelyCustomerName(inlineName) ? inlineName : ""));
+    const inlineName = lineText.match(/(?:customer|consignee|ship\s*to|delivery\s*to)\s*[:\-]?\s*([A-Z][A-Za-z0-9.\s'-]{2,60})/i)?.[1]?.trim() ?? "";
+    const resolvedName = cleanNameField(customerName || (isDisplayableCustomerName(inlineName) ? inlineName : ""));
     return {
       customerName: resolvedName,
       customerAddress: customerAddress || "",
@@ -236,7 +259,7 @@ export function parseLabelText(text: string): LabelDraft {
   const excludedProductValues = [customer.customerName, ...customer.customerAddress.split(",")];
   const descriptionProduct = descriptionIndex >= 0
     ? lines.slice(descriptionIndex + 1, chargesIndex > descriptionIndex ? chargesIndex : descriptionIndex + 8)
-      .filter((line) => line && !/\b(?:HSN|IGST|GST|SKU|Rs\.?\s*\d|Total|Amount|Qty|Quantity|Price)\b/i.test(line) && !/\b(?:meesho|valmo|shadowfax|delhivery|xpressbees|bluedart|ekart|shipping label|tax invoice|seller|pickup|delivery|barcode)\b/i.test(line))
+      .filter((line) => line && !/\b(?:HSN|IGST|GST|SKU|Rs\.?\s*\d|Total|Amount|Qty|Quantity|Price)\b/i.test(line) && isDisplayableProductName(line))
       .join(" ")
     : "";
   const productName = explicitProduct || descriptionProduct || extractProductCandidate(lines, excludedProductValues)
@@ -291,7 +314,7 @@ export function parsePositionedLabel(items: PositionedText[], pageWidth: number,
       .slice(descriptionIndex + 1, sectionEndIndex)
       .map((line) => line.parts.filter((part) => part.x >= descriptionX - 2 && part.x < chargesX).sort((left, right) => left.x - right.x).map((part) => part.text).join(" "))
       .map(normalizeLine)
-      .filter((line) => line && !isMetadataLine(line))
+      .filter((line) => line && isDisplayableProductName(line))
       .join(" ");
   }
 

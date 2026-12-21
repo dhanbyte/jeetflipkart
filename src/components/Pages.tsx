@@ -1,7 +1,8 @@
-import { ArrowDownLeft, ArrowUpRight, ArrowUpRightFromSquare, ChevronDown, ChevronRight, ClipboardList, Download, Eye, KeyRound, PackageCheck, PackageOpen, Pencil, Plus, Printer, Search, ShieldAlert, Trash2, WalletCards, X } from "lucide-react";
+import { ArrowDownLeft, ArrowUpRight, ArrowUpRightFromSquare, ChevronDown, ChevronRight, ClipboardList, Download, Eye, KeyRound, PackageCheck, PackageOpen, Pencil, Plus, Printer, ScanSearch, Search, ShieldAlert, Trash2, WalletCards, X } from "lucide-react";
 import { Fragment, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
-import { clientPendingAmount, loadClientHistory } from "../lib/data";
+import { clientPendingAmount, getShipmentLabelUrl, loadClientHistory } from "../lib/data";
+import { isDisplayableCustomerName, isDisplayableProductName } from "../lib/labelParser";
 import type { Client, ClientBalance, LedgerEntry, ReturnRecord, Shipment, StockMovement, StockProduct, WorkspaceData } from "../lib/types";
 
 const currency = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 });
@@ -193,9 +194,86 @@ function escapeHtml(value: unknown) {
   })[character] ?? character);
 }
 
-function printAccountStatement(client: Client, statement: ReturnType<typeof buildAccountStatement>) {
+function clientDisplayName(client: Client, fallbackName = "") {
+  return client.businessName?.trim() || client.name?.trim() || fallbackName.trim() || "Client name missing";
+}
+
+function panelDisplayName(client: Client) {
+  return client.panelName?.trim() || "Panel not set";
+}
+
+async function loadLabelPreviews(shipments: Shipment[]) {
+  const shipmentsWithLabels = shipments.filter((shipment) => shipment.labelPath || shipment.labelUrl);
+  if (!shipmentsWithLabels.length) return new Map<string, { src?: string; error?: string }>();
+  const { makeLabelPreview } = await import("../lib/labelPreview");
+  const previews = new Map<string, { src?: string; error?: string }>();
+  let nextIndex = 0;
+  const worker = async () => {
+    while (nextIndex < shipmentsWithLabels.length) {
+      const shipment = shipmentsWithLabels[nextIndex];
+      nextIndex += 1;
+      try {
+        const url = await getShipmentLabelUrl(shipment);
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`Label download failed (${response.status}).`);
+        previews.set(shipment.id, { src: await makeLabelPreview(await response.blob(), shipment.labelPath || shipment.labelUrl || url) });
+      } catch (issue) {
+        previews.set(shipment.id, { error: issue instanceof Error ? issue.message : "Label preview could not be loaded." });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, shipmentsWithLabels.length) }, () => worker()));
+  return previews;
+}
+
+function labelPreviewMarkup(shipment: Shipment, previews: Map<string, { src?: string; error?: string }>) {
+  if (!shipment.labelPath && !shipment.labelUrl) return "Not available";
+  const preview = previews.get(shipment.id);
+  if (preview?.src) return `<img class="label-preview" src="${escapeHtml(preview.src)}" alt="Label preview for ${escapeHtml(shipment.awb)}">`;
+  return `Preview unavailable${preview?.error ? `: ${escapeHtml(preview.error)}` : ""}`;
+}
+
+function shipmentRowsForPrint(shipments: Shipment[], previews: Map<string, { src?: string; error?: string }>, client: Client) {
+  return shipments.flatMap((shipment) => {
+    const items = shipment.items?.length ? shipment.items : [null];
+    return items.map((item, index) => {
+      const quantity = Math.max(0, Number(item?.quantity) || 0);
+      const unitCost = Math.max(0, Number(item?.unitCost) || 0);
+      const productName = isDisplayableProductName(item?.productName ?? "") ? item?.productName.trim() : "Product name unavailable";
+      const sku = item?.sku?.trim() ?? "";
+      const storedCustomerName = shipment.customerName?.trim() ?? "";
+      const customerName = isDisplayableCustomerName(storedCustomerName) ? storedCustomerName : "Customer name unavailable";
+      const labelMarkup = index === 0 ? labelPreviewMarkup(shipment, previews) : "";
+      return `<tr class="shipment-row"><td>${escapeHtml(formatDateTime(shipment.createdAt))}</td><td>${escapeHtml(clientDisplayName(client, shipment.clientName))}</td><td>${escapeHtml(productName)}${sku ? `<small>SKU ${escapeHtml(sku)}</small>` : ""}</td><td>${escapeHtml(customerName)}</td><td>${escapeHtml([shipment.orderNumber ? `Order ${shipment.orderNumber}` : "", shipment.awb ? `AWB ${shipment.awb}` : ""].filter(Boolean).join(" · ") || "—")}</td><td class="label-preview-cell">${labelMarkup}</td><td class="amount">${quantity}</td><td class="amount">${escapeHtml(preciseMoney(unitCost))}</td><td class="amount">${escapeHtml(preciseMoney(quantity * unitCost))}</td></tr>`;
+    });
+  }).join("");
+}
+
+function renderPrintDocument(popup: Window, html: string) {
+  popup.document.open();
+  popup.document.write(html);
+  popup.document.close();
+  window.setTimeout(async () => {
+    const images = Array.from(popup.document.images);
+    await Promise.all(images.map(async (image) => {
+      try {
+        await image.decode();
+      } catch {
+        image.replaceWith(popup.document.createTextNode("Preview could not be printed"));
+      }
+    }));
+    if (popup.closed) return;
+    popup.focus();
+    popup.print();
+  }, 250);
+}
+
+async function printAccountStatement(client: Client, statement: ReturnType<typeof buildAccountStatement>, shipments: Shipment[]) {
   const popup = window.open("", "_blank", "width=1000,height=800");
   if (!popup) return false;
+  popup.document.write("<!doctype html><title>Preparing PDF</title><p>Preparing statement and label previews…</p>");
+  const previews = await loadLabelPreviews(shipments);
+  const shipmentRows = shipmentRowsForPrint(shipments, previews, client);
   const balanceLabel = statement.closingBalance > 0
     ? `Due from client ${preciseMoney(statement.closingBalance)}`
     : statement.closingBalance < 0
@@ -214,15 +292,9 @@ function printAccountStatement(client: Client, statement: ReturnType<typeof buil
     ].filter(Boolean).map(escapeHtml).join("<br>");
     return `<tr><td>${escapeHtml(formatDateTime(row.createdAt))}</td><td>${escapeHtml(row.description)}${allocations ? `<small>${allocations}</small>` : ""}</td><td>${escapeHtml(row.reference || "—")}</td><td class="amount">${row.debit > 0 ? escapeHtml(preciseMoney(row.debit)) : "—"}</td><td class="amount">${row.credit > 0 ? escapeHtml(preciseMoney(row.credit)) : "—"}</td><td class="amount">${escapeHtml(runningBalance)}</td></tr>`;
   }).join("");
-  popup.document.open();
-  popup.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Account statement - ${escapeHtml(client.businessName || client.name)}</title><style>
-    @page{size:A4;margin:16mm}body{font:13px Arial,sans-serif;color:#1c2633;margin:0}header{border-bottom:2px solid #253b52;padding-bottom:14px;margin-bottom:18px}h1{font-size:22px;margin:0 0 5px}h2{font-size:17px;margin:0;color:#526174}.meta{display:grid;grid-template-columns:1fr 1fr;gap:6px 24px;margin:18px 0}.summary{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:18px 0}.summary div{border:1px solid #d5dce5;border-radius:6px;padding:10px}.summary small{display:block;color:#526174;margin-bottom:4px}.summary strong{font-size:15px}table{width:100%;border-collapse:collapse;font-size:11px}th,td{border-bottom:1px solid #dfe4ea;padding:8px 6px;text-align:left;vertical-align:top}th{background:#f2f5f8}.amount{text-align:right;white-space:nowrap}td small{display:block;color:#526174;line-height:1.5;margin-top:4px}.note{margin-top:18px;color:#526174;font-size:11px}.actions{margin:0 0 16px}.actions button{padding:9px 14px}@media print{.actions{display:none}}
-    </style></head><body><div class="actions"><button onclick="window.print()">Print / Save as PDF</button></div><header><h1>Parcel Desk</h1><h2>Client account statement · All available history</h2></header><div class="meta"><div><strong>Client:</strong> ${escapeHtml(client.businessName || client.name)}</div><div><strong>Meesho panel:</strong> ${escapeHtml(client.panelName)}</div><div><strong>Contact:</strong> ${escapeHtml(client.contactName || client.name)}</div><div><strong>Email:</strong> ${escapeHtml(client.email || "—")}</div><div><strong>Generated:</strong> ${escapeHtml(formatDateTime(new Date()))}</div><div><strong>Period:</strong> All available account history</div></div><div class="summary"><div><small>Total debits · product charges</small><strong>${escapeHtml(preciseMoney(statement.totalDebit))}</strong></div><div><small>Total credits · payments and advances</small><strong>${escapeHtml(preciseMoney(statement.totalCredit))}</strong></div><div><small>Closing balance</small><strong>${escapeHtml(balanceLabel)}</strong></div></div><table><thead><tr><th>Date / time</th><th>Product / payment details</th><th>Order / reference</th><th class="amount">Debit</th><th class="amount">Credit</th><th class="amount">Balance</th></tr></thead><tbody>${rows || `<tr><td colspan="6">No account activity is recorded.</td></tr>`}</tbody><tfoot><tr><th colspan="3">Totals</th><th class="amount">${escapeHtml(preciseMoney(statement.totalDebit))}</th><th class="amount">${escapeHtml(preciseMoney(statement.totalCredit))}</th><th class="amount">${escapeHtml(balanceLabel)}</th></tr></tfoot></table><p class="note">Payments are applied to the oldest unpaid product charges first. Any extra payment is shown as advance / client credit. This is an account statement, not a GST tax invoice.</p></body></html>`);
-  popup.document.close();
-  window.setTimeout(() => {
-    popup.focus();
-    popup.print();
-  }, 250);
+  renderPrintDocument(popup, `<!doctype html><html><head><meta charset="utf-8"><title>Account statement - ${escapeHtml(clientDisplayName(client))}</title><style>
+    @page{size:A4 landscape;margin:12mm}body{font:12px Arial,sans-serif;color:#1c2633;margin:0}header{border-bottom:2px solid #253b52;padding-bottom:14px;margin-bottom:18px}h1{font-size:22px;margin:0 0 5px}h2{font-size:17px;margin:0;color:#526174}.meta{display:grid;grid-template-columns:1fr 1fr;gap:6px 24px;margin:18px 0}.summary{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:18px 0}.summary div{border:1px solid #d5dce5;border-radius:6px;padding:10px}.summary small{display:block;color:#526174;margin-bottom:4px}.summary strong{font-size:15px}table{width:100%;border-collapse:collapse;font-size:10px}th,td{border-bottom:1px solid #dfe4ea;padding:7px 5px;text-align:left;vertical-align:top}th{background:#f2f5f8}.amount{text-align:right;white-space:nowrap}td small{display:block;color:#526174;line-height:1.5;margin-top:4px}.label-preview-cell{width:100px}.label-preview{display:block;width:75px;max-height:110px;object-fit:contain;border:1px solid #d5dce5;background:#fff}.note{margin-top:18px;color:#526174;font-size:10px}.actions{margin:0 0 16px}.actions button{padding:9px 14px}.shipment-row{break-inside:avoid}@media print{.actions{display:none}}
+    </style></head><body><div class="actions"><button onclick="window.print()">Print / Save as PDF</button></div><header><h1>Parcel Desk</h1><h2>Client account statement · All available history</h2></header><div class="meta"><div><strong>Client:</strong> ${escapeHtml(clientDisplayName(client))}</div><div><strong>Meesho panel:</strong> ${escapeHtml(panelDisplayName(client))}</div><div><strong>Contact:</strong> ${escapeHtml(client.contactName?.trim() || client.name?.trim() || "Not set")}</div><div><strong>Email:</strong> ${escapeHtml(client.email?.trim() || "Not set")}</div><div><strong>Generated:</strong> ${escapeHtml(formatDateTime(new Date()))}</div><div><strong>Period:</strong> All available account history</div></div><div class="summary"><div><small>Total debits · product charges</small><strong>${escapeHtml(preciseMoney(statement.totalDebit))}</strong></div><div><small>Total credits · payments and advances</small><strong>${escapeHtml(preciseMoney(statement.totalCredit))}</strong></div><div><small>Closing balance</small><strong>${escapeHtml(balanceLabel)}</strong></div></div><h3>Products / orders / label previews (${shipments.length} orders)</h3><table><thead><tr><th>Date / time</th><th>Client</th><th>Product</th><th>Customer</th><th>Order / AWB</th><th>Label preview</th><th class="amount">Qty</th><th class="amount">Unit amount</th><th class="amount">Line total</th></tr></thead><tbody>${shipmentRows || `<tr><td colspan="9">No orders are recorded.</td></tr>`}</tbody></table><h3>Debit / credit history</h3><table><thead><tr><th>Date / time</th><th>Product / payment details</th><th>Order / reference</th><th class="amount">Debit</th><th class="amount">Credit</th><th class="amount">Balance</th></tr></thead><tbody>${rows || `<tr><td colspan="6">No account activity is recorded.</td></tr>`}</tbody><tfoot><tr><th colspan="3">Totals</th><th class="amount">${escapeHtml(preciseMoney(statement.totalDebit))}</th><th class="amount">${escapeHtml(preciseMoney(statement.totalCredit))}</th><th class="amount">${escapeHtml(balanceLabel)}</th></tr></tfoot></table><p class="note">Payments are applied to the oldest unpaid product charges first. Any extra payment is shown as advance / client credit. This is an operational account statement, not a GST tax invoice.</p></body></html>`);
   return true;
 }
 
@@ -314,7 +386,7 @@ export function DashboardPage({ clients, balances, shipments, returns, ledgerEnt
   </div>;
 }
 
-export function OrdersPage({ shipments, clients, canManage, canUpload = canManage, search, onSearch, onUpload, onEdit, onDelete, onDownloadLabel }: {
+export function OrdersPage({ shipments, clients, canManage, canUpload = canManage, search, onSearch, onUpload, onRecoverNames, onEdit, onDelete, onDownloadLabel }: {
   shipments: Shipment[];
   clients: Client[];
   canManage: boolean;
@@ -322,6 +394,7 @@ export function OrdersPage({ shipments, clients, canManage, canUpload = canManag
   search: string;
   onSearch: (value: string) => void;
   onUpload: () => void;
+  onRecoverNames?: () => void;
   onEdit: (shipment: Shipment) => void;
   onDelete?: (shipment: Shipment) => void;
   onDownloadLabel: (shipment: Shipment) => void;
@@ -336,7 +409,7 @@ export function OrdersPage({ shipments, clients, canManage, canUpload = canManag
   }, [shipments, clients, search]);
 
   return <div className="page-stack">
-    <div className="page-toolbar"><div className="search-box"><Search size={17} /><input aria-label="Search orders" placeholder="Search order, AWB, SKU or customer" value={search} onChange={(event) => onSearch(event.target.value)} /></div>{canUpload ? <button className="button button-primary" type="button" onClick={onUpload}><Plus size={17} />Upload label</button> : null}</div>
+    <div className="page-toolbar"><div className="search-box"><Search size={17} /><input aria-label="Search orders" placeholder="Search order, AWB, SKU or customer" value={search} onChange={(event) => onSearch(event.target.value)} /></div>{canUpload || onRecoverNames ? <div className="page-toolbar-actions">{onRecoverNames ? <button className="button button-secondary" type="button" onClick={onRecoverNames}><ScanSearch size={15} />Recover names from labels</button> : null}{canUpload ? <button className="button button-primary" type="button" onClick={onUpload}><Plus size={17} />Upload label</button> : null}</div> : null}</div>
     <section className="panel-card table-panel"><div className="panel-heading"><div><h3>Shipment ledger</h3><p>{filtered.length} shipment{filtered.length === 1 ? "" : "s"} · order details and tracking IDs</p></div><span className="date-range-chip">Latest activity</span></div>
       <div className="table-wrap"><table className="data-table"><thead><tr><th>Order / customer</th><th>Product</th><th>Client / panel</th><th>AWB</th><th>Product amount</th><th>Action</th></tr></thead><tbody>
         {filtered.map((shipment) => {
@@ -344,8 +417,10 @@ export function OrdersPage({ shipments, clients, canManage, canUpload = canManag
           const productAmount = (shipment.items ?? []).reduce((sum, item) => sum + Math.max(0, Number(item.unitCost) || 0) * Math.max(0, Number(item.quantity) || 0), 0);
           const invoiceAmount = Number(shipment.invoiceTotal);
           const amountToShow = productAmount || (Number.isFinite(invoiceAmount) ? invoiceAmount : 0);
-          const customerName = /^[A-Z]{1,3}$/.test(shipment.customerName.trim()) ? "Name needs review" : shipment.customerName || "Customer not captured";
-          const productName = shipment.items[0]?.productName?.trim() || "Product name missing";
+          const storedCustomerName = shipment.customerName?.trim() ?? "";
+          const customerName = isDisplayableCustomerName(storedCustomerName) ? storedCustomerName : "Customer name unavailable";
+          const storedProductName = shipment.items[0]?.productName ?? "";
+          const productName = isDisplayableProductName(storedProductName) ? storedProductName.trim() : "Product name unavailable";
           const clientName = client?.businessName?.trim() || client?.name?.trim() || shipment.clientName?.trim() || "Client name missing";
           const panelName = client?.panelName?.trim() || client?.name?.trim() || "";
           const hasLabel = Boolean(shipment.labelPath || shipment.labelUrl);
@@ -544,6 +619,7 @@ function ClientDetailsModal({ client, shipments, ledgerEntries, clientBalance, c
   const [historyLoading, setHistoryLoading] = useState(!demoClient);
   const [historyError, setHistoryError] = useState("");
   const [statementError, setStatementError] = useState("");
+  const [statementLoading, setStatementLoading] = useState(false);
 
   useEffect(() => {
     if (demoClient) return;
@@ -588,6 +664,20 @@ function ClientDetailsModal({ client, shipments, ledgerEntries, clientBalance, c
   const dueFromClient = clientPendingAmount(client.id, allShipments, clientBalance ? [clientBalance] : []);
   const dueToClient = clientBalance?.payable ?? 0;
 
+  async function handlePrintAccountStatement() {
+    setStatementError("");
+    setStatementLoading(true);
+    try {
+      if (!await printAccountStatement(client, accountStatement, allShipments)) {
+        setStatementError("Allow pop-ups in your browser to print or save this statement as PDF.");
+      }
+    } catch (issue) {
+      setStatementError(issue instanceof Error ? issue.message : "The account statement could not be prepared.");
+    } finally {
+      setStatementLoading(false);
+    }
+  }
+
   return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
     <section className="modal-card modal-wide client-details-modal" role="dialog" aria-modal="true" aria-labelledby="client-details-title">
       <header className="modal-header"><div><span className="modal-icon"><Eye size={18} /></span><div><h2 id="client-details-title">{client.businessName || client.name}</h2><p>{client.panelName} · full client profile and account history</p></div></div><button className="icon-button" type="button" onClick={onClose} aria-label="Close client details"><X size={19} /></button></header>
@@ -618,7 +708,7 @@ function ClientDetailsModal({ client, shipments, ledgerEntries, clientBalance, c
         {historyError ? <p className="client-history-error" role="alert">Full history could not be loaded. Showing the records already loaded: {historyError}</p> : null}
         <section className="client-detail-section"><h3>Products shipped ({products.length} product{products.length === 1 ? "" : "s"})</h3><div className="table-wrap client-history-table"><table className="data-table"><thead><tr><th>Product</th><th>Units</th><th>Product amount</th></tr></thead><tbody>{products.map((product) => <tr key={`${product.sku}:${product.productName}`}><td>{product.productName}</td><td>{product.quantity}</td><td>{formatMoney(product.amount)}</td></tr>)}{!products.length ? <tr><td colSpan={3}>No products shipped yet.</td></tr> : null}{products.length ? <tr><td><strong>Total</strong></td><td><strong>{totalUnits}</strong></td><td><strong>{formatMoney(totalProductAmount)}</strong></td></tr> : null}</tbody></table></div></section>
         <section className="client-detail-section account-statement-section">
-          <div className="statement-heading"><div><h3>Debit / credit statement</h3><p>All available history · payments apply to the oldest unpaid product charges first; extra remains as advance.</p></div><button className="button button-secondary button-small" type="button" disabled={historyLoading} onClick={() => { setStatementError(""); if (!printAccountStatement(client, accountStatement)) setStatementError("Allow pop-ups in your browser to print or save this statement as PDF."); }}><Printer size={14} />{historyLoading ? "Loading history…" : "Print / Save PDF"}</button></div>
+          <div className="statement-heading"><div><h3>Debit / credit statement</h3><p>All available history · payments apply to the oldest unpaid product charges first; extra remains as advance.</p></div><button className="button button-secondary button-small" type="button" disabled={historyLoading || statementLoading} onClick={() => void handlePrintAccountStatement()}><Printer size={14} />{historyLoading ? "Loading history…" : statementLoading ? "Preparing PDF…" : "Print / Save PDF"}</button></div>
           {statementError ? <p className="client-history-error" role="alert">{statementError}</p> : null}
           <div className="client-statement-summary">
             <div><small>Total debits · product charges</small><strong>{preciseMoney(accountStatement.totalDebit)}</strong></div>
@@ -650,24 +740,18 @@ function ClientDetailsModal({ client, shipments, ledgerEntries, clientBalance, c
   </div>;
 }
 
-function printDailyClientBill(client: Client, selectedDate: string, shipments: Shipment[], entries: LedgerEntry[]) {
+async function printDailyClientBill(client: Client, selectedDate: string, shipments: Shipment[], entries: LedgerEntry[]) {
   const popup = window.open("", "_blank", "width=1000,height=800");
   if (!popup) return false;
+  popup.document.write("<!doctype html><title>Preparing PDF</title><p>Preparing statement and label previews…</p>");
   const clientShipments = shipments.filter((shipment) => shipment.clientId === client.id && dayMatches(shipment.createdAt, selectedDate));
   const clientEntries = entries.filter((entry) => entry.clientId === client.id && dayMatches(entry.createdAt, selectedDate));
   const shipmentIds = new Set(clientShipments.map((shipment) => shipment.id));
   const otherEntries = clientEntries.filter((entry) => !(entry.type === "shipment_charge" && entry.shipmentId && shipmentIds.has(entry.shipmentId)));
-  const labelLines = clientShipments.flatMap((shipment) => (shipment.items ?? []).map((item, index) => {
+  const labelLines = clientShipments.flatMap((shipment) => (shipment.items ?? []).map((item) => {
     const quantity = Math.max(0, Number(item.quantity) || 0);
     const unitCost = Math.max(0, Number(item.unitCost) || 0);
     return {
-      id: `${shipment.id}:${index}`,
-      time: formatDateTime(shipment.createdAt),
-      product: item.productName || "Product",
-      sku: item.sku || "",
-      customer: shipment.customerName || "—",
-      reference: [shipment.orderNumber ? `Order ${shipment.orderNumber}` : "", shipment.awb ? `AWB ${shipment.awb}` : ""].filter(Boolean).join(" · ") || "—",
-      labelSaved: Boolean(shipment.labelPath || shipment.labelUrl),
       quantity,
       unitCost,
       amount: quantity * unitCost,
@@ -676,7 +760,8 @@ function printDailyClientBill(client: Client, selectedDate: string, shipments: S
   const totalLabelCharges = labelLines.reduce((sum, line) => sum + line.amount, 0);
   const cashReceived = otherEntries.reduce((sum, entry) => sum + Math.max(0, Number(entry.cashDelta) || 0), 0);
   const cashPaid = otherEntries.reduce((sum, entry) => sum + Math.max(0, -(Number(entry.cashDelta) || 0)), 0);
-  const shipmentRows = labelLines.map((line) => `<tr><td>${escapeHtml(line.time)}</td><td>${escapeHtml(line.product)}${line.sku ? `<small>SKU ${escapeHtml(line.sku)}</small>` : ""}</td><td>${escapeHtml(line.customer)}</td><td>${escapeHtml(line.reference)}</td><td>${line.labelSaved ? "Saved" : "Not available"}</td><td class="amount">${line.quantity}</td><td class="amount">${escapeHtml(preciseMoney(line.unitCost))}</td><td class="amount">${escapeHtml(preciseMoney(line.amount))}</td></tr>`).join("");
+  const previews = await loadLabelPreviews(clientShipments);
+  const shipmentRows = shipmentRowsForPrint(clientShipments, previews, client);
   const entryRows = otherEntries.map((entry) => {
     const effects = [
       entry.cashDelta ? `Cash ${entry.cashDelta > 0 ? "+" : "−"}${preciseMoney(Math.abs(entry.cashDelta))}` : "",
@@ -687,15 +772,9 @@ function printDailyClientBill(client: Client, selectedDate: string, shipments: S
     return `<tr><td>${escapeHtml(formatDateTime(entry.createdAt))}</td><td>${escapeHtml(ledgerLabel(entry))}<small>${escapeHtml(entry.description || "—")}</small></td><td>${escapeHtml(entry.reference || entry.orderNumber || "—")}</td><td>${escapeHtml(effects.join(" · ") || `Entry amount ${preciseMoney(entry.amount)}`)}</td></tr>`;
   }).join("");
 
-  popup.document.open();
-  popup.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Daily account statement - ${escapeHtml(client.businessName || client.name)} - ${escapeHtml(selectedDate)}</title><style>
-    @page{size:A4 landscape;margin:12mm}body{font:12px Arial,sans-serif;color:#1c2633;margin:0}header{border-bottom:2px solid #253b52;padding-bottom:12px;margin-bottom:16px}h1{font-size:21px;margin:0 0 5px}h2{font-size:16px;margin:0;color:#526174}.meta{display:grid;grid-template-columns:1fr 1fr;gap:6px 24px;margin:14px 0}.summary{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:14px 0 20px}.summary div{border:1px solid #d5dce5;border-radius:6px;padding:10px}.summary small{display:block;color:#526174;margin-bottom:4px}.summary strong{font-size:15px}h3{font-size:14px;margin:20px 0 8px}table{width:100%;border-collapse:collapse;font-size:10px}th,td{border-bottom:1px solid #dfe4ea;padding:7px 6px;text-align:left;vertical-align:top}th{background:#f2f5f8}.amount{text-align:right;white-space:nowrap}td small{display:block;color:#526174;margin-top:3px}.note{margin-top:16px;color:#526174;font-size:10px}.actions{margin:0 0 14px}.actions button{padding:9px 14px}@media print{.actions{display:none}}
-    </style></head><body><div class="actions"><button onclick="window.print()">Print / Save as PDF</button></div><header><h1>Parcel Desk</h1><h2>Daily client account statement · ${escapeHtml(formatInputDate(selectedDate))}</h2></header><div class="meta"><div><strong>Client:</strong> ${escapeHtml(client.businessName || client.name)}</div><div><strong>Panel:</strong> ${escapeHtml(client.panelName || "—")}</div><div><strong>Contact:</strong> ${escapeHtml(client.contactName || client.name)}</div><div><strong>Email:</strong> ${escapeHtml(client.email || "—")}</div><div><strong>Statement date:</strong> ${escapeHtml(formatInputDate(selectedDate))}</div><div><strong>Generated:</strong> ${escapeHtml(formatDateTime(new Date()))}</div></div><div class="summary"><div><small>Product charges from labels uploaded</small><strong>${escapeHtml(preciseMoney(totalLabelCharges))}</strong></div><div><small>Payments received that day</small><strong>${escapeHtml(preciseMoney(cashReceived))}</strong></div><div><small>Cash paid out that day</small><strong>${escapeHtml(preciseMoney(cashPaid))}</strong></div></div><h3>Labels / orders uploaded (${clientShipments.length})</h3><table><thead><tr><th>Date / time</th><th>Product</th><th>Customer</th><th>Order / AWB</th><th>Label file</th><th class="amount">Qty</th><th class="amount">Unit amount</th><th class="amount">Line total</th></tr></thead><tbody>${shipmentRows || `<tr><td colspan="8">No labels were uploaded for this client on this date.</td></tr>`}</tbody><tfoot><tr><th colspan="7">Total label product charges</th><th class="amount">${escapeHtml(preciseMoney(totalLabelCharges))}</th></tr></tfoot></table><h3>Money ledger entries (${otherEntries.length})</h3><table><thead><tr><th>Date / time</th><th>Entry / details</th><th>Reference</th><th>Account effect</th></tr></thead><tbody>${entryRows || `<tr><td colspan="4">No other money entries were recorded for this client on this date.</td></tr>`}</tbody></table><p class="note">This statement includes label uploads and money ledger entries recorded on the selected date. Label files remain available from Orders &amp; labels. This is an operational account statement, not a GST tax invoice.</p></body></html>`);
-  popup.document.close();
-  window.setTimeout(() => {
-    popup.focus();
-    popup.print();
-  }, 250);
+  renderPrintDocument(popup, `<!doctype html><html><head><meta charset="utf-8"><title>Daily account statement - ${escapeHtml(clientDisplayName(client))} - ${escapeHtml(selectedDate)}</title><style>
+    @page{size:A4 landscape;margin:12mm}body{font:12px Arial,sans-serif;color:#1c2633;margin:0}header{border-bottom:2px solid #253b52;padding-bottom:12px;margin-bottom:16px}h1{font-size:21px;margin:0 0 5px}h2{font-size:16px;margin:0;color:#526174}.meta{display:grid;grid-template-columns:1fr 1fr;gap:6px 24px;margin:14px 0}.summary{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:14px 0 20px}.summary div{border:1px solid #d5dce5;border-radius:6px;padding:10px}.summary small{display:block;color:#526174;margin-bottom:4px}.summary strong{font-size:15px}h3{font-size:14px;margin:20px 0 8px}table{width:100%;border-collapse:collapse;font-size:9px}th,td{border-bottom:1px solid #dfe4ea;padding:6px 4px;text-align:left;vertical-align:top}th{background:#f2f5f8}.amount{text-align:right;white-space:nowrap}td small{display:block;color:#526174;margin-top:3px}.label-preview-cell{width:100px}.label-preview{display:block;width:75px;max-height:110px;object-fit:contain;border:1px solid #d5dce5;background:#fff}.note{margin-top:16px;color:#526174;font-size:10px}.actions{margin:0 0 14px}.actions button{padding:9px 14px}.shipment-row{break-inside:avoid}@media print{.actions{display:none}}
+    </style></head><body><div class="actions"><button onclick="window.print()">Print / Save as PDF</button></div><header><h1>Parcel Desk</h1><h2>Daily client account statement · ${escapeHtml(formatInputDate(selectedDate))}</h2></header><div class="meta"><div><strong>Client:</strong> ${escapeHtml(clientDisplayName(client))}</div><div><strong>Panel:</strong> ${escapeHtml(panelDisplayName(client))}</div><div><strong>Contact:</strong> ${escapeHtml(client.contactName?.trim() || client.name?.trim() || "Not set")}</div><div><strong>Email:</strong> ${escapeHtml(client.email?.trim() || "Not set")}</div><div><strong>Statement date:</strong> ${escapeHtml(formatInputDate(selectedDate))}</div><div><strong>Generated:</strong> ${escapeHtml(formatDateTime(new Date()))}</div></div><div class="summary"><div><small>Product charges from labels uploaded</small><strong>${escapeHtml(preciseMoney(totalLabelCharges))}</strong></div><div><small>Payments received that day</small><strong>${escapeHtml(preciseMoney(cashReceived))}</strong></div><div><small>Cash paid out that day</small><strong>${escapeHtml(preciseMoney(cashPaid))}</strong></div></div><h3>Labels / orders uploaded (${clientShipments.length})</h3><table><thead><tr><th>Date / time</th><th>Client</th><th>Product</th><th>Customer</th><th>Order / AWB</th><th>Label preview</th><th class="amount">Qty</th><th class="amount">Unit amount</th><th class="amount">Line total</th></tr></thead><tbody>${shipmentRows || `<tr><td colspan="9">No labels were uploaded for this client on this date.</td></tr>`}</tbody><tfoot><tr><th colspan="8">Total label product charges</th><th class="amount">${escapeHtml(preciseMoney(totalLabelCharges))}</th></tr></tfoot></table><h3>Money ledger entries (${otherEntries.length})</h3><table><thead><tr><th>Date / time</th><th>Entry / details</th><th>Reference</th><th>Account effect</th></tr></thead><tbody>${entryRows || `<tr><td colspan="4">No other money entries were recorded for this client on this date.</td></tr>`}</tbody></table><p class="note">This statement includes label uploads and money ledger entries recorded on the selected date. This is an operational account statement, not a GST tax invoice.</p></body></html>`);
   return true;
 }
 
@@ -739,6 +818,7 @@ export function LedgerPage({ clients, balances, shipments, dailyShipments, entri
   const isClient = profileRole === "client";
   const [clientFilter, setClientFilter] = useState("all");
   const [statementError, setStatementError] = useState("");
+  const [dailyPrintLoading, setDailyPrintLoading] = useState(false);
   const [expandedBulkGroups, setExpandedBulkGroups] = useState<Set<string>>(new Set());
   const filtered = (dailyEntries ?? entries.filter((entry) => dayMatches(entry.createdAt, selectedDate))).filter((entry) => clientFilter === "all" || entry.clientId === clientFilter);
   const displayRows = groupLabelCharges(filtered, selectedDate);
@@ -752,6 +832,22 @@ export function LedgerPage({ clients, balances, shipments, dailyShipments, entri
   const totalPayable = balances.filter((balance) => clientFilter === "all" || balance.clientId === clientFilter).reduce((sum, balance) => sum + balance.payable, 0);
   const totalReceivable = clients.filter((client) => clientFilter === "all" || client.id === clientFilter).reduce((sum, client) => sum + clientPendingAmount(client.id, shipments, balances), 0);
   const totalWallet = balances.filter((balance) => clientFilter === "all" || balance.clientId === clientFilter).reduce((sum, balance) => sum + (balance.walletBalance ?? 0), 0);
+
+  async function handlePrintDailyBill() {
+    if (!selectedStatementClient) return;
+    setStatementError("");
+    setDailyPrintLoading(true);
+    try {
+      if (!await printDailyClientBill(selectedStatementClient, selectedDate, shipmentsForDate, entriesForDate)) {
+        setStatementError("Allow pop-ups in your browser to print or save this daily statement as PDF.");
+      }
+    } catch (issue) {
+      setStatementError(issue instanceof Error ? issue.message : "The daily statement could not be prepared.");
+    } finally {
+      setDailyPrintLoading(false);
+    }
+  }
+
   const renderEntryRow = (entry: LedgerEntry, nested = false) => {
     const client = clients.find((row) => row.id === entry.clientId);
     const shipment = entry.shipmentId ? shipmentsById.get(entry.shipmentId) : undefined;
@@ -771,7 +867,7 @@ export function LedgerPage({ clients, balances, shipments, dailyShipments, entri
 
   return <div className="page-stack">
     <div className="page-toolbar"><div className="toolbar-description"><span className="eyebrow">{isClient ? "MY WALLET" : "CLIENT MONEY LEDGER"}</span><strong>{isClient ? "Your payout and payment history." : "Track settlements, deductions and payouts."}</strong></div>{canAdd ? <button className="button button-primary" type="button" onClick={onAdd}><Plus size={17} />Add money entry</button> : null}</div>
-    <div className="ledger-filters"><label className="filter-select"><span>Client</span><select className="input" value={clientFilter} onChange={(event) => { setClientFilter(event.target.value); setStatementError(""); }}><option value="all">All clients</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select></label><label className="date-field"><span>Activity date{dailyLoading ? " · updating" : ""}</span><input className="input" type="date" value={selectedDate} onChange={(event) => { onDateChange(event.target.value); setStatementError(""); }} /></label><button className="button button-secondary daily-bill-button" type="button" disabled={!selectedStatementClient || dailyLoading} onClick={() => { if (selectedStatementClient && !printDailyClientBill(selectedStatementClient, selectedDate, shipmentsForDate, entriesForDate)) setStatementError("Allow pop-ups in your browser to print or save this daily statement as PDF."); }}><Download size={15} />{selectedStatementClient ? "Download daily bill / PDF" : "Select a client for daily bill"}</button></div>
+    <div className="ledger-filters"><label className="filter-select"><span>Client</span><select className="input" value={clientFilter} onChange={(event) => { setClientFilter(event.target.value); setStatementError(""); }}><option value="all">All clients</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select></label><label className="date-field"><span>Activity date{dailyLoading ? " · updating" : ""}</span><input className="input" type="date" value={selectedDate} onChange={(event) => { onDateChange(event.target.value); setStatementError(""); }} /></label><button className="button button-secondary daily-bill-button" type="button" disabled={!selectedStatementClient || dailyLoading || dailyPrintLoading} onClick={() => void handlePrintDailyBill()}><Download size={15} />{dailyPrintLoading ? "Preparing PDF…" : selectedStatementClient ? "Download daily bill / PDF" : "Select a client for daily bill"}</button></div>
     {statementError ? <p className="client-history-error" role="alert">{statementError}</p> : null}
     <div className="stat-grid stat-grid-five"><StatCard label="Received that day" value={formatMoney(cashIn)} detail={isClient ? "Payments recorded for your account" : "Cash received / settlements"} icon={<ArrowDownLeft size={19} />} tone="green" /><StatCard label="Paid that day" value={formatMoney(cashOut)} detail={isClient ? "Payouts recorded for your account" : "Cash paid out"} icon={<ArrowUpRight size={19} />} tone="rose" /><StatCard label={isClient ? "Available for payout" : "Current due to clients"} value={formatMoney(totalPayable)} detail="Current payable balance" icon={<WalletCards size={19} />} tone="blue" /><StatCard label={isClient ? "Due from you" : "Current due from clients"} value={formatMoney(totalReceivable)} detail="Current receivable balance" icon={<ClipboardList size={19} />} tone="amber" /><StatCard label={isClient ? "Prepaid wallet" : "Total client wallets"} value={formatMoney(totalWallet)} detail="Wallet balance after label charges" icon={<WalletCards size={19} />} tone="violet" /></div>
     <section className="panel-card table-panel"><div className="panel-heading"><div><h3>Money entries</h3><p>{filtered.length} recorded {filtered.length === 1 ? "entry" : "entries"} grouped into {displayRows.length} row{displayRows.length === 1 ? "" : "s"} on {formatInputDate(selectedDate)}</p></div><span className="date-range-chip">Bulk label charges are grouped by client; expand to review or reverse individual AWBs.</span></div>
