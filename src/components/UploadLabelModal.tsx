@@ -288,7 +288,6 @@ export function UploadLabelModal({ clients, profile, demoMode = false, existingA
         !PRIVATE_STORAGE_ENABLED ? "Shipment rows saved; private label storage is not configured." : "",
       ].filter(Boolean);
       setPriceWarning(notices.join(" "));
-      window.setTimeout(onClose, notices.length ? 5000 : 1200);
     } catch (issue) {
       if (!demoMode && savedThisRun > 0) await onSaved().catch(() => undefined);
       const reason = issue instanceof Error ? issue.message : "The shipment could not be saved.";
@@ -298,9 +297,9 @@ export function UploadLabelModal({ clients, profile, demoMode = false, existingA
     }
   }
 
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (!reading && !saving && event.target === event.currentTarget) onClose(); }}>
     <section className="modal-card modal-wide upload-modal" role="dialog" aria-modal="true" aria-labelledby="upload-title">
-      <header className="modal-header"><div><span className="modal-icon"><UploadCloud size={19} /></span><div><h2 id="upload-title">Upload Meesho labels</h2><p>Confirming adds each row’s price × quantity to that client’s pending amount.</p></div></div><button className="icon-button" type="button" onClick={onClose} aria-label="Close"><X size={19} /></button></header>
+      <header className="modal-header"><div><span className="modal-icon"><UploadCloud size={19} /></span><div><h2 id="upload-title">Upload Meesho labels</h2><p>Confirming adds each row’s price × quantity to that client’s pending amount.</p></div></div><button className="icon-button" type="button" onClick={onClose} disabled={reading || saving} aria-label="Close"><X size={19} /></button></header>
       <form onSubmit={handleSubmit}>
         <div className="modal-body upload-body upload-compact-body">
           <div className="upload-column upload-compact-sidebar">
@@ -338,8 +337,8 @@ export function UploadLabelModal({ clients, profile, demoMode = false, existingA
         </div>
         {error ? <div className="modal-message error-message" role="alert">{error}</div> : null}
         {priceWarning ? <div className="modal-message price-warning" role="status">{priceWarning}</div> : null}
-        {success ? <div className="modal-message success-message"><Check size={16} />{demoMode ? `${labels.length} demo row${labels.length === 1 ? "" : "s"} saved temporarily.` : `${labels.length} shipment${labels.length === 1 ? "" : "s"} saved; AWBs reserved.`}</div> : null}
-        <footer className="modal-footer upload-modal-footer"><div className="upload-grand-total"><small>Total amount</small><strong>₹{grandTotal.toFixed(2)}</strong></div><div className="upload-footer-actions"><button className="button button-secondary" type="button" onClick={onClose}>Cancel</button><button className="button button-primary" type="submit" disabled={saving || reading || success || !remainingCount}>{saving ? "Saving…" : `Confirm ${remainingCount} row${remainingCount === 1 ? "" : "s"}`}<Check size={16} /></button></div></footer>
+        {success ? <div className="modal-message success-message"><Check size={16} />{demoMode ? `${labels.length} demo row${labels.length === 1 ? "" : "s"} saved temporarily.` : `${labels.length} shipment${labels.length === 1 ? "" : "s"} saved; AWBs reserved. Refresh records manually when ready.`}</div> : null}
+        <footer className="modal-footer upload-modal-footer"><div className="upload-grand-total"><small>Total amount</small><strong>₹{grandTotal.toFixed(2)}</strong></div><div className="upload-footer-actions"><button className="button button-secondary" type="button" onClick={onClose} disabled={reading || saving}>Close</button><button className="button button-primary" type="submit" disabled={saving || reading || success || !remainingCount}>{saving ? "Saving…" : `Confirm ${remainingCount} row${remainingCount === 1 ? "" : "s"}`}<Check size={16} /></button></div></footer>
       </form>
     </section>
   </div>;

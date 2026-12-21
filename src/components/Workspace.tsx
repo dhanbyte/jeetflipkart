@@ -263,8 +263,6 @@ export function Workspace({ user, profile, onLogout, demoMode = false }: { user:
       });
       return;
     }
-    void refresh(true);
-    void refreshDaily(selectedDate);
   }
 
   async function handleOperationsSaved() {
