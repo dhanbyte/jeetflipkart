@@ -9,6 +9,7 @@ function callable<TInput, TOutput>(name: string) {
   if (!app) throw new Error("Firebase is not configured.");
   return httpsCallable<TInput, TOutput>(getFunctions(app, "us-central1"), name);
 }
+ 
 
 export async function uploadToImageKit(
   clientId: string,

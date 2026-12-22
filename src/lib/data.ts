@@ -21,7 +21,7 @@ import {
 import { deleteObject, getBlob, ref } from "firebase/storage";
 import { requireFirebase } from "./firebase";
 import { supabase } from "./supabase";
-import { createClientSupabase, createLedgerEntrySupabase, createReturnRecordSupabase, createShipmentSupabase, deleteClientSupabase, deleteLedgerEntrySupabase, deleteReturnRecordSupabase, deleteShipmentSupabase, downloadSupabaseFile, loadClientHistorySupabase, loadDailyActivitySupabase, loadStockInventorySupabase, loadWorkspaceSupabase, receiveStockSupabase, removeSupabaseFile, saveProductPriceDefaultSupabase, updateClientDetailsSupabase, updateReturnRecordSupabase, updateShipmentDetailsSupabase, updateShipmentStatusSupabase, uploadSupabaseFile } from "./supabaseData";
+import { createClientSupabase, createLedgerEntrySupabase, createReturnRecordSupabase, createShipmentSupabase, deleteClientSupabase, deleteLedgerEntrySupabase, deleteReturnRecordSupabase, deleteShipmentSupabase, downloadSupabaseFile, loadClientHistorySupabase, loadDailyActivitySupabase, loadStockInventorySupabase, loadWorkspaceSupabase, lookupShipmentByTrackingSupabase, receiveStockSupabase, removeSupabaseFile, saveProductPriceDefaultSupabase, updateClientDetailsSupabase, updateReturnRecordSupabase, updateShipmentDetailsSupabase, updateShipmentStatusSupabase, uploadSupabaseFile } from "./supabaseData";
 import type { Client, ClientBalance, EvidenceFile, LedgerEntry, ProductPriceDefault, ReturnRecord, Shipment, ShipmentItem, StockReceipt, UserProfile, WorkspaceData } from "./types";
 
 const PAGE_LIMIT = 500;
@@ -357,6 +357,26 @@ export async function updateClientDetails(
 
 export function normalizeAwb(value: string) {
   return (value ?? "").toUpperCase().replace(/[\s-]/g, "").trim();
+}
+
+export async function lookupShipmentByTrackingCode(value: string): Promise<Shipment | null> {
+  const candidates = Array.from(new Set([
+    value.toUpperCase().replace(/[^A-Z0-9]/g, ""),
+    ...value.toUpperCase().split(/[^A-Z0-9]+/).map((part) => part.trim()),
+  ])).filter((candidate) => candidate.length >= 4);
+  if (!candidates.length) return null;
+  if (supabase) return lookupShipmentByTrackingSupabase(candidates);
+
+  const { db } = requireFirebase();
+  for (const candidate of candidates) {
+    for (const field of ["awb", "orderNumber", "subOrderNumber"] as const) {
+      const snapshot = await withFirestoreContext("shipments", getDocs(query(collection(db, "shipments"), where(field, "==", candidate), limit(2))));
+      if (snapshot.size > 1) throw new Error("This tracking code matches multiple shipments. Select the correct order manually.");
+      const matched = snapshot.docs[0];
+      if (matched) return { id: matched.id, ...matched.data() } as Shipment;
+    }
+  }
+  return null;
 }
 
 async function awbDocumentId(awb: string) {

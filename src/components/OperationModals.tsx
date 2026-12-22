@@ -1,9 +1,123 @@
-import { Check, Copy, FileImage, FileVideo, KeyRound, LoaderCircle, Plus, UploadCloud, X } from "lucide-react";
+import { Check, Copy, FileImage, FileVideo, KeyRound, LoaderCircle, Plus, Trash2, UploadCloud, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import type { ReactNode } from "react";
-import { createClient, createLedgerEntry, createReturnRecord, deleteUploadedFile, getProtectedFileUrl, PRIVATE_STORAGE_ENABLED, newReturnId, normalizeAwb, receiveStock, updateClientDetails, updateShipmentDetails, uploadReturnFile } from "../lib/data";
+import { createClient, createLedgerEntry, createReturnRecord, deleteUploadedFile, getProtectedFileUrl, lookupShipmentByTrackingCode, PRIVATE_STORAGE_ENABLED, newReturnId, normalizeAwb, receiveStock, updateClientDetails, updateShipmentDetails, uploadReturnFile } from "../lib/data";
 import { saveClientLogin } from "../lib/clientLogin";
-import type { Client, EvidenceFile, LedgerType, ReturnCondition, ReturnRecord, Shipment, StockProduct, StockReceipt, UserProfile } from "../lib/types";
+import type { Client, EvidenceFile, LedgerEntry, LedgerType, ReturnCondition, ReturnRecord, Shipment, StockProduct, StockReceipt, UserProfile } from "../lib/types";
+
+type BulkDeletePreview = {
+  awb: string;
+  shipment?: Shipment;
+  status: "ready" | "missing" | "ambiguous" | "blocked";
+  reason?: string;
+  walletAdjustment: number;
+};
+
+export function BulkDeleteShipmentsModal({ shipments, clients, returns, ledgerEntries, onClose, onDeleteShipment, onComplete }: {
+  shipments: Shipment[];
+  clients: Client[];
+  returns: ReturnRecord[];
+  ledgerEntries: LedgerEntry[];
+  onClose: () => void;
+  onDeleteShipment: (shipment: Shipment) => Promise<void>;
+  onComplete: () => Promise<void>;
+}) {
+  const [trackingIds, setTrackingIds] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [results, setResults] = useState<Record<string, string>>({});
+  const [error, setError] = useState("");
+  const clientNames = useMemo(() => new Map(clients.map((client) => [client.id, client.businessName || client.name])), [clients]);
+  const parsedIds = useMemo(() => {
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    let duplicates = 0;
+    for (const value of trackingIds.split(/[\n,;]+/).map((part) => part.trim()).filter(Boolean)) {
+      const normalized = normalizeAwb(value);
+      if (!normalized || seen.has(normalized)) {
+        duplicates += 1;
+        continue;
+      }
+      seen.add(normalized);
+      ids.push(value);
+    }
+    return { ids, duplicates };
+  }, [trackingIds]);
+  const preview = useMemo<BulkDeletePreview[]>(() => parsedIds.ids.map((awb) => {
+    const normalized = normalizeAwb(awb);
+    const matches = shipments.filter((shipment) => normalizeAwb(shipment.awb) === normalized);
+    if (matches.length === 0) return { awb, status: "missing", reason: "No matching order found in the loaded records.", walletAdjustment: 0 };
+    if (matches.length > 1) return { awb, status: "ambiguous", reason: "More than one order has this tracking ID.", walletAdjustment: 0 };
+    const shipment = matches[0];
+    const hasReturn = returns.some((record) => record.shipmentId === shipment.id);
+    const hasOtherLedgerEntry = ledgerEntries.some((entry) => entry.shipmentId === shipment.id && entry.type !== "shipment_charge");
+    const walletAdjustment = -ledgerEntries
+      .filter((entry) => entry.shipmentId === shipment.id && entry.type === "shipment_charge")
+      .reduce((sum, entry) => sum + (Number(entry.walletDelta) || 0), 0);
+    const reason = hasReturn ? "Has a linked return record; keep it for the audit trail." : hasOtherLedgerEntry ? "Has linked payment history; keep it for the audit trail." : undefined;
+    return { awb, shipment, status: reason ? "blocked" : "ready", reason, walletAdjustment };
+  }), [parsedIds.ids, shipments, returns, ledgerEntries]);
+  const eligibleItems = preview.filter((item) => item.status === "ready" && item.shipment);
+  const readyItems = eligibleItems.filter((item) => !results[item.awb]?.startsWith("Deleted;"));
+  const totalWalletAdjustment = eligibleItems.reduce((sum, item) => sum + item.walletAdjustment, 0);
+  const close = () => {
+    if (!busy) onClose();
+  };
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError("");
+    if (!confirmed) {
+      setError("Confirm that you want to permanently delete these orders and adjust their linked wallet charges.");
+      return;
+    }
+    if (parsedIds.ids.length > 100) {
+      setError("Process up to 100 tracking IDs at a time.");
+      return;
+    }
+    if (readyItems.length === 0) {
+      setError("There are no eligible orders to delete.");
+      return;
+    }
+    setBusy(true);
+    try {
+      for (const item of readyItems) {
+        try {
+          await onDeleteShipment(item.shipment!);
+          setResults((current) => ({ ...current, [item.awb]: "Deleted; linked wallet balance updated." }));
+        } catch (issue) {
+          setResults((current) => ({ ...current, [item.awb]: issue instanceof Error ? issue.message : "Delete failed." }));
+        }
+      }
+      await onComplete();
+    } catch (issue) {
+      setError(issue instanceof Error ? issue.message : "Workspace records could not be refreshed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const statusText: Record<BulkDeletePreview["status"], string> = {
+    ready: "Ready",
+    missing: "Not found",
+    ambiguous: "Ambiguous",
+    blocked: "Keep for audit",
+  };
+
+  return <Modal title="Bulk delete orders by tracking ID" description="Paste AWB/tracking IDs, one per line. Only exact matches can be selected." onClose={close} wide>
+    <form className="modal-form" onSubmit={submit}>
+      <label className="form-field"><span className="field-label">Tracking IDs · up to 100</span><textarea className="input textarea" value={trackingIds} onChange={(event) => { setTrackingIds(event.target.value); setConfirmed(false); setResults({}); setError(""); }} placeholder={"Paste one AWB per line\nExample: 123456789012"} rows={5} disabled={busy} /></label>
+      {parsedIds.duplicates > 0 ? <p className="data-note">{parsedIds.duplicates} duplicate tracking ID{parsedIds.duplicates === 1 ? "" : "s"} ignored.</p> : null}
+      {parsedIds.ids.length > 100 ? <div className="form-error" role="alert">Process up to 100 tracking IDs at a time.</div> : null}
+      {preview.length > 0 ? <div className="bulk-delete-preview"><div className="bulk-delete-summary"><strong>{eligibleItems.length} eligible</strong><span>Estimated wallet balance adjustment: {formatRupees(totalWalletAdjustment)}</span></div><div className="table-wrap"><table className="data-table"><thead><tr><th>Tracking ID</th><th>Order / client</th><th>Wallet adjustment</th><th>Result</th></tr></thead><tbody>
+        {preview.map((item) => <tr key={normalizeAwb(item.awb)}><td>{item.awb}</td><td>{item.shipment ? <>{item.shipment.orderNumber} · {clientNames.get(item.shipment.clientId) || item.shipment.clientName || "Client"}</> : item.reason}</td><td>{formatRupees(item.walletAdjustment)}</td><td><span className={`bulk-delete-status bulk-delete-${item.status}`}>{results[item.awb] || item.reason || statusText[item.status]}</span></td></tr>)}
+      </tbody></table></div></div> : null}
+      <label className="bulk-delete-confirm"><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} disabled={busy || readyItems.length === 0} /><span>I checked the tracking IDs. Permanently delete eligible orders and reverse their linked shipment charges.</span></label>
+      {error ? <div className="form-error" role="alert">{error}</div> : null}
+      <footer className="modal-footer"><button className="button button-secondary" type="button" onClick={close} disabled={busy}>Close</button><button className="button button-secondary danger-button" type="submit" disabled={busy || !confirmed || readyItems.length === 0 || parsedIds.ids.length > 100}>{busy ? <><LoaderCircle className="spin" size={16} /> Processing…</> : <><Trash2 size={15} /> Delete {readyItems.length} orders</>}</button></footer>
+    </form>
+  </Modal>;
+}
 
 export function AddClientModal({ profile, onClose, onSaved }: { profile: UserProfile; onClose: () => void; onSaved: () => Promise<void> }) {
   const [name, setName] = useState("");
@@ -160,10 +274,21 @@ export function ClientLoginModal({ client, onClose, onSaved }: { client: Client;
 }
 
 function findShipmentByTrackingCode(value: string, shipments: Shipment[]) {
-  const awbKey = normalizeAwb(value);
-  if (!awbKey) return undefined;
-  return shipments.find((shipment) => normalizeAwb(shipment.awb) === awbKey)
-    ?? shipments.find((shipment) => normalizeAwb(shipment.orderNumber) === awbKey);
+  const normalize = (code: string) => code.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const codes = Array.from(new Set([
+    normalize(value),
+    ...value.toUpperCase().split(/[^A-Z0-9]+/).map(normalize),
+  ])).filter(Boolean);
+  const shipmentCodes = (shipment: Shipment) => [shipment.awb, shipment.orderNumber, shipment.subOrderNumber ?? ""].map(normalize).filter(Boolean);
+  const exactMatches = shipments.filter((shipment) => shipmentCodes(shipment).some((code) => codes.includes(code)));
+  if (exactMatches.length === 1) return exactMatches[0];
+  if (exactMatches.length > 1) return undefined;
+
+  const longCodes = codes.filter((code) => code.length >= 8);
+  const partialMatches = shipments.filter((shipment) => shipmentCodes(shipment).some((savedCode) =>
+    savedCode.length >= 8 && longCodes.some((code) => savedCode.includes(code) || code.includes(savedCode)),
+  ));
+  return partialMatches.length === 1 ? partialMatches[0] : undefined;
 }
 
 export function ReturnModal({ clients, shipments, returns, profile, onClose, onSaved }: { clients: Client[]; shipments: Shipment[]; returns: ReturnRecord[]; profile: UserProfile; onClose: () => void; onSaved: () => Promise<void> }) {
@@ -171,6 +296,7 @@ export function ReturnModal({ clients, shipments, returns, profile, onClose, onS
   const [clientId, setClientId] = useState(initialClientId);
   const [shipmentId, setShipmentId] = useState("");
   const [trackingIdInput, setTrackingIdInput] = useState("");
+  const [foundShipment, setFoundShipment] = useState<Shipment | null>(null);
   const [returnAwb, setReturnAwb] = useState("");
   const [reason, setReason] = useState("");
   const [condition, setCondition] = useState<ReturnCondition>("quarantine");
@@ -179,34 +305,96 @@ export function ReturnModal({ clients, shipments, returns, profile, onClose, onS
   const [video, setVideo] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [lookupLoading, setLookupLoading] = useState(false);
+  const [scanStatus, setScanStatus] = useState<"idle" | "found" | "not-found" | "error">("idle");
+  const scanTimer = useRef<number | null>(null);
+  const scanRequest = useRef(0);
 
-  const selectedShipment = shipments.find((shipment) => shipment.id === shipmentId);
-  const trackingMatch = useMemo(() => findShipmentByTrackingCode(trackingIdInput, shipments), [trackingIdInput, shipments]);
+  const selectedShipment = shipments.find((shipment) => shipment.id === shipmentId)
+    ?? (foundShipment?.id === shipmentId ? foundShipment : undefined);
   const duplicateReturn = returns.find((record) => {
     if (!selectedShipment) return false;
     const sameShipment = record.shipmentId === selectedShipment.id || normalizeAwb(record.awb) === normalizeAwb(selectedShipment.awb);
     return sameShipment && normalizeAwb(record.returnAwb ?? "") === normalizeAwb(returnAwb);
   });
   const clientShipments = useMemo(() => {
-    if (!clientId) return shipments;
-    return shipments.filter((shipment) => shipment.clientId === clientId);
-  }, [shipments, clientId]);
+    const matches = clientId ? shipments.filter((shipment) => shipment.clientId === clientId) : shipments;
+    if (foundShipment && foundShipment.clientId === clientId && !matches.some((shipment) => shipment.id === foundShipment.id)) {
+      return [foundShipment, ...matches];
+    }
+    return matches;
+  }, [shipments, clientId, foundShipment]);
 
-  useEffect(() => {
-    if (!trackingIdInput.trim()) {
-      setShipmentId("");
+  function cancelScanTimer() {
+    if (scanTimer.current !== null) window.clearTimeout(scanTimer.current);
+    scanTimer.current = null;
+  }
+
+  function selectShipment(shipment: Shipment) {
+    setFoundShipment(shipment);
+    setClientId(shipment.clientId);
+    setShipmentId(shipment.id);
+    setTrackingIdInput(shipment.awb || shipment.orderNumber);
+    setScanStatus("found");
+    setLookupLoading(false);
+    setError("");
+  }
+
+  async function resolveTrackingCode(value: string, request = ++scanRequest.current) {
+    if (request !== scanRequest.current) return;
+    const localMatch = findShipmentByTrackingCode(value, shipments);
+    if (localMatch) {
+      selectShipment(localMatch);
       return;
     }
-    if (!trackingMatch) {
-      setShipmentId("");
+
+    setLookupLoading(true);
+    setScanStatus("idle");
+    try {
+      const match = await lookupShipmentByTrackingCode(value);
+      if (request !== scanRequest.current) return;
+      if (!match) {
+        setShipmentId("");
+        setFoundShipment(null);
+        setScanStatus("not-found");
+        return;
+      }
+      selectShipment(match);
+    } catch (issue) {
+      if (request !== scanRequest.current) return;
+      setError(issue instanceof Error ? issue.message : "The shipment could not be looked up.");
+      setScanStatus("error");
+    } finally {
+      if (request === scanRequest.current) setLookupLoading(false);
+    }
+  }
+
+  function handleTrackingInput(value: string) {
+    cancelScanTimer();
+    const request = ++scanRequest.current;
+    setTrackingIdInput(value);
+    setShipmentId("");
+    setFoundShipment(null);
+    setScanStatus("idle");
+    setLookupLoading(false);
+    setError("");
+
+    const localMatch = findShipmentByTrackingCode(value, shipments);
+    if (localMatch) {
+      selectShipment(localMatch);
       return;
     }
-    setClientId(trackingMatch.clientId);
-    setShipmentId(trackingMatch.id);
-    if (trackingIdInput !== (trackingMatch.awb || trackingMatch.orderNumber)) {
-      setTrackingIdInput(trackingMatch.awb || trackingMatch.orderNumber);
-    }
-  }, [trackingIdInput, trackingMatch]);
+    if (value.replace(/[^A-Z0-9]/gi, "").length < 8) return;
+    scanTimer.current = window.setTimeout(() => {
+      scanTimer.current = null;
+      void resolveTrackingCode(value, request);
+    }, 350);
+  }
+
+  useEffect(() => () => {
+    cancelScanTimer();
+    scanRequest.current += 1;
+  }, []);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -253,9 +441,9 @@ export function ReturnModal({ clients, shipments, returns, profile, onClose, onS
   return <Modal title="Record a return" description={PRIVATE_STORAGE_ENABLED ? "Attach optional return parcel photos and an unboxing video." : "Supabase private storage is not configured; return evidence cannot be uploaded."} onClose={onClose} wide>
     <form className="modal-form" onSubmit={submit}>
       <div className="form-grid">
-        <label className="form-field"><span className="field-label">Scan tracking ID / AWB</span><input className="input" autoFocus value={trackingIdInput} onChange={(event) => { setTrackingIdInput(event.target.value); setShipmentId(""); setError(""); }} onKeyDown={(event) => { if (event.key !== "Enter") return; event.preventDefault(); const match = findShipmentByTrackingCode(event.currentTarget.value, shipments); if (!match) { setShipmentId(""); setError("No saved shipment matches this tracking ID. Check the barcode and scan again."); return; } setClientId(match.clientId); setShipmentId(match.id); setTrackingIdInput(match.awb || match.orderNumber); setError(""); }} placeholder="Scan barcode or type the exact AWB" /><small className="field-help">A barcode scanner can type the AWB here; client and order details fill automatically.</small></label>
-        <label className="form-field"><span className="field-label">Client / panel</span><select className="input" value={clientId} onChange={(event) => { setClientId(event.target.value); setShipmentId(""); setTrackingIdInput(""); }} required><option value="">Choose client</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name} · {client.panelName}</option>)}</select></label>
-        <label className="form-field"><span className="field-label">Original shipment</span><select className="input" value={shipmentId} onChange={(event) => { setShipmentId(event.target.value); const next = shipments.find((shipment) => shipment.id === event.target.value); if (next) { setClientId(next.clientId); setTrackingIdInput(next.awb || next.orderNumber); } }} required><option value="">Choose order / AWB</option>{clientShipments.map((shipment) => <option key={shipment.id} value={shipment.id}>{shipment.orderNumber} · {shipment.awb} · {shipment.items[0]?.productName ?? "Product"} · {clients.find((client) => client.id === shipment.clientId)?.name ?? shipment.clientId}</option>)}</select></label>
+        <label className="form-field"><span className="field-label">Scan tracking ID / AWB</span><input className="input" autoFocus value={trackingIdInput} onChange={(event) => handleTrackingInput(event.target.value)} onKeyDown={(event) => { if (event.key !== "Enter") return; event.preventDefault(); cancelScanTimer(); void resolveTrackingCode(event.currentTarget.value); }} placeholder="Scan barcode or type the exact AWB" /><small className="field-help">{lookupLoading ? "Searching all saved shipments…" : scanStatus === "not-found" ? "No saved shipment matches this tracking ID. Check the barcode and scan again." : "A barcode scanner can type the AWB here; client and order details fill automatically."}</small></label>
+        <label className="form-field"><span className="field-label">Client / panel</span><select className="input" value={clientId} onChange={(event) => { cancelScanTimer(); scanRequest.current += 1; setClientId(event.target.value); setShipmentId(""); setFoundShipment(null); setTrackingIdInput(""); setScanStatus("idle"); }} required><option value="">Choose client</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name} · {client.panelName}</option>)}</select></label>
+        <label className="form-field"><span className="field-label">Original shipment</span><select className="input" value={shipmentId} onChange={(event) => { const next = shipments.find((shipment) => shipment.id === event.target.value); if (next) selectShipment(next); else { setShipmentId(""); setFoundShipment(null); } }} required><option value="">Choose order / AWB</option>{clientShipments.map((shipment) => <option key={shipment.id} value={shipment.id}>{shipment.orderNumber} · {shipment.awb} · {shipment.items[0]?.productName ?? "Product"} · {clients.find((client) => client.id === shipment.clientId)?.name ?? shipment.clientId}</option>)}</select></label>
         <Field label="Return AWB (if shown)" value={returnAwb} onChange={setReturnAwb} />
         <Field label="Return reason" value={reason} onChange={setReason} placeholder="Wrong item, damaged, customer return…" />
       </div>

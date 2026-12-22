@@ -171,6 +171,9 @@ a { color: inherit; }
 .ledger-bulk-detail-row { background: #fcfdfd; }
 .ledger-bulk-detail-row td:first-child { padding-left: 22px; }
 .table-panel .panel-heading { padding: 14px 17px; }
+.orders-pagination { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 16px; border-top: 1px solid #edf0f4; color: #7f8c9d; font-size: 10px; }
+.orders-pagination > div { display: flex; align-items: center; gap: 10px; }
+.orders-pagination button:disabled { opacity: .5; cursor: not-allowed; }
 .button { min-height: 36px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 0 13px; border: 1px solid transparent; border-radius: 8px; font-size: 10.5px; font-weight: 700; transition: transform .12s ease, background .15s ease, box-shadow .15s ease; white-space: nowrap; }
 .button:active { transform: translateY(1px); }
 .button-primary { color: #fff; background: #18836d; border-color: #18836d; box-shadow: 0 3px 8px rgba(24,131,109,.11); }
@@ -287,6 +290,10 @@ a { color: inherit; }
 .name-recovery-status details { color: #69788c; }
 .name-recovery-status summary { cursor: pointer; }
 .name-recovery-status pre { max-height: 110px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px; border-radius: 7px; background: #f7f9fb; }
+.upload-page-host { min-width: 0; width: 100%; }
+.upload-page-wrap { width: 100%; }
+.upload-page-card { width: 100%; height: min(78vh, 900px); min-height: 560px; overflow: hidden; display: flex; flex-direction: column; background: #fff; border: 1px solid #e8edf3; border-radius: 16px; box-shadow: 0 12px 35px rgba(22,36,54,.08); }
+.upload-page-card > form { display: flex; min-height: 0; flex: 1; flex-direction: column; overflow: hidden; }
 .upload-modal.modal-wide { width: min(100%, 1240px); }
 .modal-card > form { display: flex; min-height: 0; flex: 1; flex-direction: column; overflow: hidden; }
 .modal-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 19px 21px; border-bottom: 1px solid #edf0f4; }
@@ -300,6 +307,16 @@ a { color: inherit; }
 .modal-form > .modal-footer { margin: 2px -21px 0; padding: 13px 21px; }
 .modal-footer { display: flex; flex: 0 0 auto; align-items: center; justify-content: flex-end; gap: 8px; padding: 13px 21px; border-top: 1px solid #edf0f4; background: #fff; }
 .modal-form > .modal-footer { position: sticky; bottom: 0; }
+.bulk-delete-preview { overflow: hidden; border: 1px solid #edf0f4; border-radius: 9px; }
+.bulk-delete-preview .table-wrap { max-height: 270px; overflow: auto; }
+.bulk-delete-preview .data-table { white-space: normal; }
+.bulk-delete-summary { display: flex; justify-content: space-between; gap: 12px; padding: 10px 12px; color: #64748b; background: #f8fafc; font-size: 10px; }
+.bulk-delete-summary strong { color: #236d5e; }
+.bulk-delete-status { display: inline-block; max-width: 260px; color: #69788c; font-size: 9px; line-height: 1.4; overflow-wrap: anywhere; }
+.bulk-delete-ready { color: #167460; }
+.bulk-delete-blocked, .bulk-delete-ambiguous, .bulk-delete-missing { color: #a94e5a; }
+.bulk-delete-confirm { display: flex; align-items: flex-start; gap: 8px; color: #5e6d80; font-size: 10px; line-height: 1.5; }
+.bulk-delete-confirm input { flex: 0 0 auto; margin: 2px 0 0; accent-color: #b42332; }
 .upload-body { display: grid; grid-template-columns: 240px minmax(0,1fr); gap: 22px; }
 .upload-compact-sidebar { min-width: 0; }
 .upload-compact-sidebar .dropzone { min-height: 130px; }
@@ -539,6 +556,8 @@ a { color: inherit; }
   .page-toolbar .filter-select { margin-left: 0; }
   .page-toolbar .filter-select .input { min-width: 112px; }
   .page-toolbar-actions { width: 100%; justify-content: flex-end; flex-wrap: wrap; }
+  .orders-pagination { align-items: flex-start; flex-direction: column; }
+  .orders-pagination > div { width: 100%; justify-content: space-between; }
   .stock-toolbar-actions { width: 100%; margin-left: 0; }
   .stock-toolbar-actions .date-field { flex: 1; }
   .stock-toolbar-actions .date-field .input { min-width: 0; }
@@ -562,6 +581,7 @@ a { color: inherit; }
   .name-recovery-modal { width: 100%; }
   .name-recovery-row { grid-template-columns: 1fr; }
   .name-recovery-toolbar { align-items: flex-start; flex-direction: column; }
+  .upload-page-card { height: min(76vh, 850px); min-height: 500px; border-radius: 12px; }
   .modal-form > .modal-footer { margin: 2px -14px 0; padding: 11px 14px; }
   .modal-footer { padding: 10px 14px; }
   .upload-body { grid-template-columns: 1fr; gap: 14px; }

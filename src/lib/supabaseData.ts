@@ -137,6 +137,19 @@ export async function loadWorkspaceSupabase(profile: UserProfile): Promise<Works
   };
 }
 
+export async function lookupShipmentByTrackingSupabase(candidates: string[]): Promise<Shipment | null> {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  for (const column of ["awb", "order_number", "sub_order_number"] as const) {
+    for (const candidate of candidates) {
+      const { data, error } = await supabase.from("shipments").select("*").ilike(column, candidate).limit(2);
+      if (error) throw error;
+      if ((data?.length ?? 0) > 1) throw new Error("This tracking code matches multiple shipments. Select the correct order manually.");
+      if (data?.[0]) return camelizeKeys(data[0]) as Shipment;
+    }
+  }
+  return null;
+}
+
 export async function loadStockInventorySupabase(dateValue: string): Promise<{ products: StockProduct[]; movements: StockMovement[] }> {
   if (!supabase) throw new Error("Supabase is not configured.");
   const [year, month, day] = dateValue.split("-").map(Number);

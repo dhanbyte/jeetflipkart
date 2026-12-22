@@ -386,7 +386,7 @@ export function DashboardPage({ clients, balances, shipments, returns, ledgerEnt
   </div>;
 }
 
-export function OrdersPage({ shipments, clients, canManage, canUpload = canManage, search, onSearch, onUpload, onRecoverNames, onBulkLabelPdf, onEdit, onDelete, onDownloadLabel }: {
+export function OrdersPage({ shipments, clients, canManage, canUpload = canManage, search, onSearch, onUpload, onRecoverNames, onBulkLabelPdf, onBulkDelete, onEdit, onDelete, onDownloadLabel }: {
   shipments: Shipment[];
   clients: Client[];
   canManage: boolean;
@@ -396,25 +396,40 @@ export function OrdersPage({ shipments, clients, canManage, canUpload = canManag
   onUpload: () => void;
   onRecoverNames?: () => void;
   onBulkLabelPdf?: () => void;
+  onBulkDelete?: () => void;
   onEdit: (shipment: Shipment) => void;
   onDelete?: (shipment: Shipment) => void;
   onDownloadLabel: (shipment: Shipment) => void;
 }) {
+  const [currentPage, setCurrentPage] = useState(1);
+  const pageSize = 50;
+  const clientsById = useMemo(() => new Map(clients.map((client) => [client.id, client])), [clients]);
   const filtered = useMemo(() => {
     const needle = search.trim().toLowerCase();
     return shipments.filter((shipment) => {
       if (!needle) return true;
-      const client = clients.find((row) => row.id === shipment.clientId);
+      const client = clientsById.get(shipment.clientId);
       return [shipment.orderNumber, shipment.subOrderNumber, shipment.awb, shipment.customerName, shipment.customerAddress, client?.name, ...shipment.items.flatMap((item) => [item.productName, item.sku])].some((value) => value?.toLowerCase().includes(needle));
     });
-  }, [shipments, clients, search]);
+  }, [shipments, clientsById, search]);
+  const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const visiblePage = Math.min(currentPage, pageCount);
+  const pageShipments = filtered.slice((visiblePage - 1) * pageSize, visiblePage * pageSize);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [search]);
+
+  useEffect(() => {
+    setCurrentPage((page) => Math.min(page, pageCount));
+  }, [pageCount]);
 
   return <div className="page-stack">
-    <div className="page-toolbar"><div className="search-box"><Search size={17} /><input aria-label="Search orders" placeholder="Search order, AWB, SKU or customer" value={search} onChange={(event) => onSearch(event.target.value)} /></div>{canUpload || onRecoverNames || onBulkLabelPdf ? <div className="page-toolbar-actions">{onBulkLabelPdf ? <button className="button button-secondary" type="button" onClick={onBulkLabelPdf}><Download size={15} />Bulk label PDF</button> : null}{onRecoverNames ? <button className="button button-secondary" type="button" onClick={onRecoverNames}><ScanSearch size={15} />Recover names from labels</button> : null}{canUpload ? <button className="button button-primary" type="button" onClick={onUpload}><Plus size={17} />Upload label</button> : null}</div> : null}</div>
+    <div className="page-toolbar"><div className="search-box"><Search size={17} /><input aria-label="Search orders" placeholder="Search order, AWB, SKU or customer" value={search} onChange={(event) => onSearch(event.target.value)} /></div>{canUpload || onRecoverNames || onBulkLabelPdf || onBulkDelete ? <div className="page-toolbar-actions">{onBulkLabelPdf ? <button className="button button-secondary" type="button" onClick={onBulkLabelPdf}><Download size={15} />Bulk label PDF</button> : null}{onBulkDelete ? <button className="button button-secondary danger-button" type="button" onClick={onBulkDelete}><Trash2 size={15} />Bulk delete by AWB</button> : null}{onRecoverNames ? <button className="button button-secondary" type="button" onClick={onRecoverNames}><ScanSearch size={15} />Recover names from labels</button> : null}{canUpload ? <button className="button button-primary" type="button" onClick={onUpload}><Plus size={17} />Upload label</button> : null}</div> : null}</div>
     <section className="panel-card table-panel"><div className="panel-heading"><div><h3>Shipment ledger</h3><p>{filtered.length} shipment{filtered.length === 1 ? "" : "s"} · order details and tracking IDs</p></div><span className="date-range-chip">Latest activity</span></div>
       <div className="table-wrap"><table className="data-table"><thead><tr><th>Order / customer</th><th>Product</th><th>Client / panel</th><th>AWB</th><th>Product amount</th><th>Action</th></tr></thead><tbody>
-        {filtered.map((shipment) => {
-          const client = clients.find((row) => row.id === shipment.clientId);
+        {pageShipments.map((shipment) => {
+          const client = clientsById.get(shipment.clientId);
           const productAmount = (shipment.items ?? []).reduce((sum, item) => sum + Math.max(0, Number(item.unitCost) || 0) * Math.max(0, Number(item.quantity) || 0), 0);
           const invoiceAmount = Number(shipment.invoiceTotal);
           const amountToShow = productAmount || (Number.isFinite(invoiceAmount) ? invoiceAmount : 0);
@@ -436,6 +451,7 @@ export function OrdersPage({ shipments, clients, canManage, canUpload = canManag
         })}
         {filtered.length === 0 ? <tr><td colSpan={6}><EmptyState title="No shipments match" text={shipments.length ? "Try another search." : "Upload a label to create the first shipment."} action={canUpload && shipments.length === 0 ? onUpload : undefined} /></td></tr> : null}
       </tbody></table></div>
+      {filtered.length > 0 ? <div className="orders-pagination"><span>Showing {(visiblePage - 1) * pageSize + 1}–{Math.min(visiblePage * pageSize, filtered.length)} of {filtered.length}</span><div><button className="button button-secondary button-small" type="button" onClick={() => setCurrentPage((page) => Math.max(1, page - 1))} disabled={visiblePage === 1} aria-label="Previous orders page">Previous</button><span>Page {visiblePage} of {pageCount}</span><button className="button button-secondary button-small" type="button" onClick={() => setCurrentPage((page) => Math.min(pageCount, page + 1))} disabled={visiblePage === pageCount} aria-label="Next orders page">Next</button></div></div> : null}
     </section>
   </div>;
 }
