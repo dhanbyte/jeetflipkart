@@ -161,7 +161,7 @@ a { color: inherit; }
 .search-box input::placeholder { color: #a3adba; }
 .filter-select { margin-left: auto; }
 .filter-select .input { min-width: 130px; height: 37px; }
-.ledger-filters { display: flex; align-items: end; gap: 12px; }
+.ledger-filters { display: flex; align-items: end; gap: 12px; flex-wrap: wrap; }
 .ledger-filters .filter-select { margin-left: 0; }
 .ledger-filters .filter-select .input { min-width: 180px; }
 .ledger-filters .date-field .input { min-width: 160px; }

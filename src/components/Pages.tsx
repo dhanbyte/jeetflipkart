@@ -834,28 +834,65 @@ function groupLabelCharges(entries: LedgerEntry[], selectedDate: string): Ledger
 export function LedgerPage({ clients, balances, shipments, dailyShipments, entries, dailyEntries, dailyLoading = false, selectedDate, onDateChange, canAdd, onAdd, onDelete, profileRole = "admin" }: { clients: Client[]; balances: ClientBalance[]; shipments: Shipment[]; dailyShipments?: Shipment[]; entries: LedgerEntry[]; dailyEntries?: LedgerEntry[]; dailyLoading?: boolean; selectedDate: string; onDateChange: (value: string) => void; canAdd: boolean; onAdd: () => void; onDelete?: (entry: LedgerEntry) => void; profileRole?: string }) {
   const isClient = profileRole === "client";
   const [clientFilter, setClientFilter] = useState("all");
+  const [entryView, setEntryView] = useState<"day" | "payments">("day");
   const [statementError, setStatementError] = useState("");
   const [dailyPrintLoading, setDailyPrintLoading] = useState(false);
   const [expandedBulkGroups, setExpandedBulkGroups] = useState<Set<string>>(new Set());
-  const filtered = (dailyEntries ?? entries.filter((entry) => dayMatches(entry.createdAt, selectedDate))).filter((entry) => clientFilter === "all" || entry.clientId === clientFilter);
-  const displayRows = groupLabelCharges(filtered, selectedDate);
+  const [expandedDailyClients, setExpandedDailyClients] = useState<Set<string>>(new Set());
+  const dailyFiltered = (dailyEntries ?? entries.filter((entry) => dayMatches(entry.createdAt, selectedDate))).filter((entry) => clientFilter === "all" || entry.clientId === clientFilter);
+  const paymentHistory = entries
+    .filter((entry) => entry.type === "client_receipt" || entry.type === "wallet_credit")
+    .filter((entry) => clientFilter === "all" || entry.clientId === clientFilter)
+    .sort((left, right) => (timestampDate(right.createdAt)?.getTime() ?? 0) - (timestampDate(left.createdAt)?.getTime() ?? 0));
+  const filtered = entryView === "payments" ? paymentHistory : dailyFiltered;
+  const displayRows = entryView === "payments"
+    ? paymentHistory.map((entry): LedgerDisplayRow => ({ kind: "entry", key: entry.id, entry }))
+    : groupLabelCharges(filtered, selectedDate);
   const selectedStatementClientId = clientFilter === "all" && isClient && clients.length === 1 ? clients[0].id : clientFilter;
   const selectedStatementClient = clients.find((client) => client.id === selectedStatementClientId);
   const shipmentsForDate = dailyShipments ?? shipments.filter((shipment) => dayMatches(shipment.createdAt, selectedDate));
   const entriesForDate = dailyEntries ?? entries.filter((entry) => dayMatches(entry.createdAt, selectedDate));
   const shipmentsById = useMemo(() => new Map(shipments.map((shipment) => [shipment.id, shipment])), [shipments]);
-  const cashIn = filtered.reduce((sum, entry) => sum + Math.max(entry.cashDelta, 0), 0);
-  const cashOut = filtered.reduce((sum, entry) => sum + Math.max(-entry.cashDelta, 0), 0);
+  const dailyClientReports = useMemo(() => clients
+    .filter((client) => clientFilter === "all" || client.id === clientFilter)
+    .map((client) => {
+      const clientShipments = shipmentsForDate.filter((shipment) => shipment.clientId === client.id);
+      const clientEntries = entriesForDate.filter((entry) => entry.clientId === client.id);
+      const products = new Map<string, { name: string; sku: string; quantity: number }>();
+      let productAmount = 0;
+      for (const shipment of clientShipments) {
+        for (const item of shipment.items ?? []) {
+          const name = item.productName || "Product name unavailable";
+          const sku = item.sku || "";
+          const key = `${name}:${sku}`;
+          const product = products.get(key) ?? { name, sku, quantity: 0 };
+          product.quantity += Number(item.quantity) || 0;
+          products.set(key, product);
+          productAmount += Math.max(0, Number(item.unitCost) || 0) * Math.max(0, Number(item.quantity) || 0);
+        }
+      }
+      return {
+        client,
+        shipments: clientShipments,
+        products: Array.from(products.values()),
+        productAmount,
+        cashReceived: clientEntries.reduce((sum, entry) => sum + Math.max(Number(entry.cashDelta) || 0, 0), 0),
+        paidToClient: clientEntries.filter((entry) => entry.type === "client_payment").reduce((sum, entry) => sum + Math.max(-(Number(entry.cashDelta) || 0), 0), 0),
+        currentPayable: balances.find((balance) => balance.clientId === client.id)?.payable ?? 0,
+      };
+    }), [clients, clientFilter, shipmentsForDate, entriesForDate, balances]);
+  const cashIn = dailyFiltered.reduce((sum, entry) => sum + Math.max(entry.cashDelta, 0), 0);
+  const cashOut = dailyFiltered.reduce((sum, entry) => sum + Math.max(-entry.cashDelta, 0), 0);
   const totalPayable = balances.filter((balance) => clientFilter === "all" || balance.clientId === clientFilter).reduce((sum, balance) => sum + balance.payable, 0);
   const totalReceivable = clients.filter((client) => clientFilter === "all" || client.id === clientFilter).reduce((sum, client) => sum + clientPendingAmount(client.id, shipments, balances), 0);
   const totalWallet = balances.filter((balance) => clientFilter === "all" || balance.clientId === clientFilter).reduce((sum, balance) => sum + (balance.walletBalance ?? 0), 0);
 
-  async function handlePrintDailyBill() {
-    if (!selectedStatementClient) return;
+  async function handlePrintDailyBill(client = selectedStatementClient) {
+    if (!client) return;
     setStatementError("");
     setDailyPrintLoading(true);
     try {
-      if (!await printDailyClientBill(selectedStatementClient, selectedDate, shipmentsForDate, entriesForDate)) {
+      if (!await printDailyClientBill(client, selectedDate, shipmentsForDate, entriesForDate)) {
         setStatementError("Allow pop-ups in your browser to print or save this daily statement as PDF.");
       }
     } catch (issue) {
@@ -884,10 +921,32 @@ export function LedgerPage({ clients, balances, shipments, dailyShipments, entri
 
   return <div className="page-stack">
     <div className="page-toolbar"><div className="toolbar-description"><span className="eyebrow">{isClient ? "MY WALLET" : "CLIENT MONEY LEDGER"}</span><strong>{isClient ? "Your payout and payment history." : "Track settlements, deductions and payouts."}</strong></div>{canAdd ? <button className="button button-primary" type="button" onClick={onAdd}><Plus size={17} />Add money entry</button> : null}</div>
-    <div className="ledger-filters"><label className="filter-select"><span>Client</span><select className="input" value={clientFilter} onChange={(event) => { setClientFilter(event.target.value); setStatementError(""); }}><option value="all">All clients</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select></label><label className="date-field"><span>Activity date{dailyLoading ? " · updating" : ""}</span><input className="input" type="date" value={selectedDate} onChange={(event) => { onDateChange(event.target.value); setStatementError(""); }} /></label><button className="button button-secondary daily-bill-button" type="button" disabled={!selectedStatementClient || dailyLoading || dailyPrintLoading} onClick={() => void handlePrintDailyBill()}><Download size={15} />{dailyPrintLoading ? "Preparing PDF…" : selectedStatementClient ? "Download daily bill / PDF" : "Select a client for daily bill"}</button></div>
+    <div className="ledger-filters"><label className="filter-select"><span>Client</span><select className="input" value={clientFilter} onChange={(event) => { setClientFilter(event.target.value); setStatementError(""); }}><option value="all">All clients</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select></label><label className="filter-select"><span>Show entries</span><select className="input" value={entryView} onChange={(event) => setEntryView(event.target.value as "day" | "payments")}><option value="day">Selected date</option><option value="payments">All client payments</option></select></label><label className="date-field"><span>{entryView === "payments" ? "Summary date" : "Activity date"}{dailyLoading ? " · updating" : ""}</span><input className="input" type="date" value={selectedDate} onChange={(event) => { onDateChange(event.target.value); setStatementError(""); }} /></label><button className="button button-secondary daily-bill-button" type="button" disabled={!selectedStatementClient || dailyLoading || dailyPrintLoading} onClick={() => void handlePrintDailyBill()}><Download size={15} />{dailyPrintLoading ? "Preparing PDF…" : selectedStatementClient ? "Download daily bill / PDF" : "Select a client for daily bill"}</button></div>
     {statementError ? <p className="client-history-error" role="alert">{statementError}</p> : null}
     <div className="stat-grid stat-grid-five"><StatCard label="Received that day" value={formatMoney(cashIn)} detail={isClient ? "Payments recorded for your account" : "Cash received / settlements"} icon={<ArrowDownLeft size={19} />} tone="green" /><StatCard label="Paid that day" value={formatMoney(cashOut)} detail={isClient ? "Payouts recorded for your account" : "Cash paid out"} icon={<ArrowUpRight size={19} />} tone="rose" /><StatCard label={isClient ? "Available for payout" : "Current due to clients"} value={formatMoney(totalPayable)} detail="Current payable balance" icon={<WalletCards size={19} />} tone="blue" /><StatCard label={isClient ? "Due from you" : "Current due from clients"} value={formatMoney(totalReceivable)} detail="Current receivable balance" icon={<ClipboardList size={19} />} tone="amber" /><StatCard label={isClient ? "Prepaid wallet" : "Total client wallets"} value={formatMoney(totalWallet)} detail="Wallet balance after label charges" icon={<WalletCards size={19} />} tone="violet" /></div>
-    <section className="panel-card table-panel"><div className="panel-heading"><div><h3>Money entries</h3><p>{filtered.length} recorded {filtered.length === 1 ? "entry" : "entries"} grouped into {displayRows.length} row{displayRows.length === 1 ? "" : "s"} on {formatInputDate(selectedDate)}</p></div><span className="date-range-chip">Bulk label charges are grouped by client; expand to review or reverse individual AWBs.</span></div>
+    <section className="panel-card table-panel"><div className="panel-heading"><div><h3>Daily client order report</h3><p>{formatInputDate(selectedDate)} · Product amount is unit cost × quantity; current payable is shown separately.{dailyLoading ? " Loading daily activity…" : ""}</p></div><span className="date-range-chip">{dailyClientReports.length} client{dailyClientReports.length === 1 ? "" : "s"}</span></div>
+      <div className="table-wrap"><table className="data-table"><thead><tr><th>Client / panel</th><th>Orders</th><th>Products / quantities</th><th>Product amount</th><th>Paid to client today</th><th>Current due to client</th><th>Report</th></tr></thead><tbody>
+        {dailyClientReports.map((report) => {
+          const expanded = expandedDailyClients.has(report.client.id);
+          return <Fragment key={report.client.id}>
+            <tr>
+              <td><div className="table-primary">{report.client.businessName || report.client.name}</div><div className="table-secondary">{report.client.panelName}</div></td>
+              <td>{report.shipments.length}</td>
+              <td>{report.products.length ? report.products.map((product) => `${product.name}${product.sku ? ` (${product.sku})` : ""} × ${product.quantity}`).join(" · ") : "No products"}</td>
+              <td className="money-positive">{formatMoney(report.productAmount)}</td>
+              <td>{formatMoney(report.paidToClient)}</td>
+              <td>{formatMoney(report.currentPayable)}</td>
+              <td><div className="table-actions-stack"><button className="button button-secondary button-small" type="button" onClick={() => setExpandedDailyClients((current) => { const next = new Set(current); if (expanded) next.delete(report.client.id); else next.add(report.client.id); return next; })}>{expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}{expanded ? "Hide details" : "Order details"}</button><button className="button button-secondary button-small" type="button" disabled={dailyLoading || dailyPrintLoading} onClick={() => void handlePrintDailyBill(report.client)}><Printer size={13} />Print daily report</button></div></td>
+            </tr>
+            {expanded ? <tr className="ledger-bulk-detail-row"><td colSpan={7}>{report.shipments.length ? <div className="table-wrap"><table className="data-table daily-client-detail-table"><thead><tr><th>Order / AWB</th><th>Customer / time</th><th>Product / SKU</th><th>Qty</th><th>Unit amount</th><th>Line total</th></tr></thead><tbody>
+              {report.shipments.flatMap((shipment) => (shipment.items ?? []).length ? shipment.items.map((item, index) => <tr key={`${shipment.id}:${index}`}><td><div>{shipment.orderNumber || "Order not recorded"}</div><div className="table-secondary">AWB {shipment.awb}</div></td><td><div>{shipment.customerName || "Customer not captured"}</div><div className="table-secondary">{formatDateTime(shipment.createdAt)}</div></td><td><div>{item.productName || "Product name unavailable"}</div><div className="table-secondary">{item.sku || "No SKU"}</div></td><td>{item.quantity}</td><td>{formatMoney(item.unitCost)}</td><td>{formatMoney(Math.max(0, Number(item.unitCost) || 0) * Math.max(0, Number(item.quantity) || 0))}</td></tr>) : [<tr key={shipment.id}><td><div>{shipment.orderNumber || "Order not recorded"}</div><div className="table-secondary">AWB {shipment.awb}</div></td><td>{shipment.customerName || "Customer not captured"}</td><td colSpan={4}>No product details saved.</td></tr>])}
+            </tbody></table></div> : <p className="data-note">No orders were added for this client on {formatInputDate(selectedDate)}.</p>}</td></tr> : null}
+          </Fragment>;
+        })}
+        {dailyClientReports.length === 0 ? <tr><td colSpan={7}><EmptyState title="No clients available" text="Daily client reports will appear here when a client is connected." /></td></tr> : null}
+      </tbody></table></div>
+    </section>
+    <section className="panel-card table-panel"><div className="panel-heading"><div><h3>{entryView === "payments" ? "Client payment history" : "Money entries"}</h3><p>{entryView === "payments" ? `${filtered.length} client payment${filtered.length === 1 ? "" : "s"} · all available history` : `${filtered.length} recorded ${filtered.length === 1 ? "entry" : "entries"} grouped into ${displayRows.length} row${displayRows.length === 1 ? "" : "s"} on ${formatInputDate(selectedDate)}`}</p></div><span className="date-range-chip">{entryView === "payments" ? "Receipts and wallet credits · newest first" : "Bulk label charges are grouped by client; expand to review or reverse individual AWBs."}</span></div>
       <div className="table-wrap"><table className="data-table"><thead><tr><th>Client / panel</th><th>Entry</th><th>Reference</th><th>Cash flow</th><th>Payable change</th><th>Receivable change</th><th>Wallet change</th><th>Recorded</th>{onDelete ? <th>Action</th> : null}</tr></thead><tbody>{displayRows.map((row) => {
         if (row.kind === "entry") return renderEntryRow(row.entry);
         const expanded = expandedBulkGroups.has(row.key);
@@ -919,7 +978,7 @@ export function LedgerPage({ clients, balances, shipments, dailyShipments, entri
           </tr>
           {expanded ? row.entries.map((entry) => renderEntryRow(entry, true)) : null}
         </Fragment>;
-      })}{filtered.length === 0 ? <tr><td colSpan={onDelete ? 9 : 8}><EmptyState title="No entries for this date" text="Record the Meesho settlement, client payout or deduction when it happens." action={canAdd ? onAdd : undefined} /></td></tr> : null}</tbody></table></div>
+      })}{filtered.length === 0 ? <tr><td colSpan={onDelete ? 9 : 8}><EmptyState title={entryView === "payments" ? "No client payments found" : "No entries for this date"} text={entryView === "payments" ? "Client receipts and wallet credits will appear here." : "Record the Meesho settlement, client payout or deduction when it happens."} action={canAdd ? onAdd : undefined} /></td></tr> : null}</tbody></table></div>
     </section>
     <p className="data-note">{isClient ? "Your account history is read-only. Contact the operations team if a balance needs review." : "Corrections create a separate ledger entry so the original payment history remains available."}</p>
   </div>;
